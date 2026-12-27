@@ -10,7 +10,11 @@ import http.cookies
 import json
 import mimetypes
 import os
-import pwd
+import sys
+
+IS_WINDOWS = os.name == "nt"
+if not IS_WINDOWS:
+    import pwd
 import re
 import secrets
 import shutil
@@ -143,7 +147,7 @@ def run(args, cwd=None, timeout=25):
     with tempfile.TemporaryFile() as out:
         try:
             proc = subprocess.Popen(args, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
-                                    env=env, start_new_session=True)
+                                    env=env, **({} if IS_WINDOWS else {"start_new_session": True}))
         except FileNotFoundError:
             return {"code": 127, "output": "Команда недоступна: " + str(args[0])}
         try:
@@ -151,9 +155,16 @@ def run(args, cwd=None, timeout=25):
         except subprocess.TimeoutExpired:
             import signal
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                if IS_WINDOWS:
+                    # Terminate the process tree when a Windows command times out.
+                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                    if proc.poll() is None:
+                        proc.kill()
+                else:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            except (OSError, subprocess.TimeoutExpired):
+                if proc.poll() is None: proc.kill()
             proc.wait()
             code = 124
         length = out.tell()
@@ -166,6 +177,7 @@ def run(args, cwd=None, timeout=25):
     return {"code": code, "output": result}
 
 def service_info(unit):
+    if IS_WINDOWS: return {"ActiveState":"unknown"} if unit else {}
     if not unit or not UNIT.fullmatch(unit):
         return {}
     r = run(["systemctl","show","--no-pager",unit, "-p","Id","-p","ActiveState","-p","SubState","-p","UnitFileState","-p","MainPID","-p","MemoryCurrent","-p","CPUUsageNSec","-p","WorkingDirectory","-p","Description","-p","FragmentPath","-p","NRestarts","-p","User"],timeout=4)
@@ -175,6 +187,7 @@ def service_info(unit):
 
 def units():
     global UNIT_CACHE, UNIT_CACHE_TIME
+    if IS_WINDOWS: return {}
     with LOCK:
         if time.time()-UNIT_CACHE_TIME < 30:
             return UNIT_CACHE.copy()
@@ -240,6 +253,7 @@ def norm_project(data):
     if service and (not UNIT.fullmatch(service) or service=="ayla-hub.service"):
         raise HubError("Некоректний systemd-сервіс")
     if service:
+        if IS_WINDOWS: raise HubError("На Windows залиш поле systemd-сервісу порожнім")
         info = service_info(service)
         # Match unit working directory when one is available; refuse system services.
         try:
@@ -271,9 +285,49 @@ def save_project(data, pid=None):
     event("project","Збережено проєкт "+values[0],pid)
     return project(pid)
 
+def windows_metric(d):
+    """Read native Windows metrics without an additional pip dependency."""
+    global CPU_PREV
+    import ctypes
+    from ctypes import wintypes
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD)] + [
+            (name, ctypes.c_ulonglong) for name in (
+                "ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile",
+                "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual")]
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    idle, system, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+    kernel.GetSystemTimes.argtypes = [ctypes.POINTER(wintypes.FILETIME)] * 3
+    kernel.GetSystemTimes.restype = wintypes.BOOL
+    if kernel.GetSystemTimes(ctypes.byref(idle), ctypes.byref(system), ctypes.byref(user)):
+        as_int = lambda f: (f.dwHighDateTime << 32) | f.dwLowDateTime
+        now = (as_int(system) + as_int(user), as_int(idle))
+        if CPU_PREV and now[0] > CPU_PREV[0]:
+            d["cpu"] = round(max(0, min(100, 100 * (1 - (now[1] - CPU_PREV[1]) / (now[0] - CPU_PREV[0])))), 1)
+        CPU_PREV = now
+    m = MemoryStatus()
+    m.dwLength = ctypes.sizeof(m)
+    kernel.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MemoryStatus)]
+    kernel.GlobalMemoryStatusEx.restype = wintypes.BOOL
+    if kernel.GlobalMemoryStatusEx(ctypes.byref(m)) and m.ullTotalPhys:
+        d["ram_total"] = int(m.ullTotalPhys)
+        d["ram_used"] = int(m.ullTotalPhys - m.ullAvailPhys)
+        d["ram"] = round(d["ram_used"] / d["ram_total"] * 100, 1)
+    kernel.GetTickCount64.argtypes = []
+    kernel.GetTickCount64.restype = ctypes.c_ulonglong
+    d["uptime"] = kernel.GetTickCount64() / 1000
+
 def metric():
     global CPU_PREV
     d = {"time": stamp(), "cpu":None,"ram":None,"ram_used":0,"ram_total":0,"temp":None,"disk":None,"disk_free":0,"uptime":None,"load":[]}
+    if IS_WINDOWS:
+        try:
+            windows_metric(d)
+        except (OSError, AttributeError, ValueError):
+            pass
+        usage=shutil.disk_usage(DATA)
+        d["disk"]=round(100*usage.used/usage.total,1); d["disk_free"]=usage.free
+        return d
     try:
         vals = [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:]]
         now=(sum(vals[:8]), vals[3]+vals[4])
@@ -329,7 +383,7 @@ def walk_files(p, rel=""):
             st=f.stat()
         except OSError:
             continue
-        result.append({"name":f.name,"path":str(f.relative_to(root)),"dir":f.is_dir(),"size":st.st_size,"modified":st.st_mtime,
+        result.append({"name":f.name,"path":f.relative_to(root).as_posix(),"dir":f.is_dir(),"size":st.st_size,"modified":st.st_mtime,
                        "editable":f.is_file() and (f.suffix.lower() in EDITABLE or f.name in EDITABLE) and st.st_size<=1_000_000,
                        "database":f.is_file() and f.suffix.lower() in DB_EXT})
     return result
@@ -386,7 +440,7 @@ def backups(p):
         if not generation.is_dir() or generation.is_symlink(): continue
         for f in generation.rglob("*"):
             if f.is_file() and not f.is_symlink():
-                result.append({"id":str(f.relative_to(root)),"path":str(f.relative_to(generation)),
+                result.append({"id":f.relative_to(root).as_posix(),"path":f.relative_to(generation).as_posix(),
                                "date":generation.name,"size":f.stat().st_size})
                 if len(result)>=200: return result
     return result
@@ -399,7 +453,7 @@ def backup_read(p, ident):
     f=(root/rel).resolve()
     if not f.is_relative_to(root.resolve()) or not f.is_file():
         raise HubError("Backup не знайдено",404)
-    path=str(Path(*rel.parts[1:]))
+    path=Path(*rel.parts[1:]).as_posix()
     current=file_read(p,path)
     if f.stat().st_size>1_000_000:
         raise HubError("Резервна копія завелика для редактора")
@@ -408,14 +462,19 @@ def backup_read(p, ident):
     return {**current,"backup_content":content}
 
 
+def git_hooks_setting():
+    path = DATA / "no-hooks"
+    path.mkdir(exist_ok=True)
+    return "core.hooksPath=" + str(path)
+
 def git(p, action):
     root=safe_root(p["path"])
     commands={
       "status":["git","status","--short","--branch"],
       "log":["git","log","-15","--oneline","--decorate"],
       "diff":["git","diff","--stat"],
-      "fetch":["git","-c","core.hooksPath=/dev/null","fetch","--prune"],
-      "pull":["git","-c","core.hooksPath=/dev/null","pull","--ff-only"],
+      "fetch":["git","-c",git_hooks_setting(),"fetch","--prune"],
+      "pull":["git","-c",git_hooks_setting(),"pull","--ff-only"],
     }
     if action not in commands: raise HubError("Невідома Git-операція")
     if not (root/".git").exists(): raise HubError("Папка не є Git-репозиторієм")
@@ -488,12 +547,13 @@ def db_scan(p):
         for name in files:
             f=Path(folder)/name
             if f.suffix.lower() in DB_EXT and not f.is_symlink() and not SECRET.search(name):
-                try: result.append({"path":str(f.relative_to(root)),"size":f.stat().st_size})
+                try: result.append({"path":f.relative_to(root).as_posix(),"size":f.stat().st_size})
                 except OSError: pass
         if len(result)>=100: break
     return result[:100]
 
 def service_action(p, action):
+    if IS_WINDOWS: raise HubError("Systemd доступний тільки на Linux / Raspberry Pi")
     unit=p["service"]
     if not unit or not UNIT.fullmatch(unit) or unit=="ayla-hub.service": raise HubError("Сервіс не налаштовано")
     if action not in {"start","stop","restart","enable","disable"}: raise HubError("Невідома операція")
@@ -522,7 +582,7 @@ def create_project(data):
         parsed=urllib.parse.urlsplit(url)
         if parsed.scheme!="https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise HubError("Дозволено HTTPS URL репозиторію без токенів")
-        r=run(["git","-c","core.hooksPath=/dev/null","clone","--",url,str(target)],timeout=120)
+        r=run(["git","-c",git_hooks_setting(),"clone","--",url,str(target)],timeout=120)
         if r["code"]: raise HubError("Git clone не вдався: "+r["output"][-2000:])
     elif mode=="empty":
         target.mkdir()
@@ -648,6 +708,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif action=="files": out=walk_files(p,q.get("path",""))
                     elif action=="file": out=file_read(p,q.get("path",""))
                     elif action=="logs":
+                        if IS_WINDOWS: raise HubError("Журнал systemd доступний тільки на Linux / Raspberry Pi")
                         if not p["service"]: raise HubError("Сервіс не налаштовано")
                         out=run(["journalctl","-u",p["service"],"-n",str(min(500,max(20,int(q.get("lines","150"))))),"--no-pager","--output=short-iso"],timeout=10)
                     elif action=="databases": out=db_scan(p)
@@ -666,12 +727,15 @@ class Handler(BaseHTTPRequestHandler):
                     elif action=="db": out=guarded(pid,lambda:database(p,data.get("op",""),data))
                     elif action=="terminal":
                         root=safe_root(p["path"])
-                        commands={"ls":["ls","-lah"],"disk":["du","-sh","."],"processes":["ps","-u",str(os.getuid()),"-o","pid,%cpu,%mem,comm","--sort=-%cpu"],"python":["python3","--version"],"git":["git","status","--short","--branch"]}
+                        if IS_WINDOWS:
+                            commands={"ls":["cmd.exe","/d","/c","dir"],"disk":[sys.executable,"-c","import shutil; print(shutil.disk_usage('.'))"],"processes":["tasklist.exe"],"python":[sys.executable,"--version"],"git":["git","status","--short","--branch"]}
+                        else:
+                            commands={"ls":["ls","-lah"],"disk":["du","-sh","."],"processes":["ps","-u",str(os.getuid()),"-o","pid,%cpu,%mem,comm","--sort=-%cpu"],"python":[sys.executable,"--version"],"git":["git","status","--short","--branch"]}
                         op=data.get("op")
                         if op=="custom" and cfg().get("allow_terminal",False):
                             command=str(data.get("command",""))
                             if not command or len(command)>1000: raise HubError("Некоректна команда")
-                            args=["/bin/bash","-c",command]
+                            args=["cmd.exe","/d","/c",command] if IS_WINDOWS else ["/bin/bash","-c",command]
                         elif op in commands: args=commands[op]
                         else: raise HubError("Ця команда недоступна")
                         out=guarded(pid,lambda:run(args,root,timeout=20))
@@ -696,7 +760,7 @@ class Server(ThreadingHTTPServer):
 
 def main():
     a=argparse.ArgumentParser()
-    a.add_argument("--configure",action="store_true"); a.add_argument("--host",default="0.0.0.0"); a.add_argument("--port",type=int,default=8100)
+    a.add_argument("--configure",action="store_true"); a.add_argument("--host",default="127.0.0.1" if IS_WINDOWS else "0.0.0.0"); a.add_argument("--port",type=int,default=8100)
     a.add_argument("--root",action="append")
     a.add_argument("--password-reset",action="store_true")
     args=a.parse_args()
@@ -710,10 +774,10 @@ def main():
         if len(password)<12 or password!=getpass.getpass("Повтори пароль: "):
             raise SystemExit("Паролі не збігаються або закороткі")
         salt=secrets.token_hex(16)
-        obj={**old,"roots":args.root or old.get("roots",[str(Path.home())]),"allow_terminal":old.get("allow_terminal",False),"salt":salt,"password_hash":auth_hash(password,salt)}
+        obj={**old,"roots":args.root or old.get("roots",[str(BASE.parent if IS_WINDOWS else Path.home())]),"allow_terminal":old.get("allow_terminal",False),"salt":salt,"password_hash":auth_hash(password,salt)}
         CONFIG.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+"\n"); os.chmod(CONFIG,0o600)
         init(); print("Налаштування збережено."); return
-    if not CONFIG.exists(): raise SystemExit("Спершу: python3 hub.py --configure")
+    if not CONFIG.exists(): raise SystemExit("Спершу в терміналі: python hub.py --configure" if IS_WINDOWS else "Спершу: python3 hub.py --configure")
     init()
     threading.Thread(target=sampler,daemon=True).start()
     print(f"Ayla Hub: http://{args.host}:{args.port}",flush=True)
