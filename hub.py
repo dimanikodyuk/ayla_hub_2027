@@ -760,7 +760,7 @@ class Server(ThreadingHTTPServer):
 
 def main():
     a=argparse.ArgumentParser()
-    a.add_argument("--configure",action="store_true"); a.add_argument("--host",default="127.0.0.1" if IS_WINDOWS else "0.0.0.0"); a.add_argument("--port",type=int,default=8100)
+    a.add_argument("--configure",action="store_true"); a.add_argument("--host",default="127.0.0.1" if IS_WINDOWS else "0.0.0.0"); a.add_argument("--port",type=int,default=8200)
     a.add_argument("--root",action="append")
     a.add_argument("--password-reset",action="store_true")
     args=a.parse_args()
