@@ -19,6 +19,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import socket
 import subprocess
 import tempfile
 import threading
@@ -45,6 +46,8 @@ LOCK = threading.RLock()
 BUSY = set()
 HISTORY = collections.deque(maxlen=360)
 CPU_PREV = None
+SERVICE_CPU = {}
+HUB_SERVICES = {"ayla-hub.service", "ayla-hub-2027.service"}
 UNIT_CACHE = {}
 UNIT_CACHE_TIME = 0
 START = time.time()
@@ -75,14 +78,30 @@ def init():
           id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL,
           service TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 0,
           category TEXT NOT NULL DEFAULT 'Інше', description TEXT NOT NULL DEFAULT '',
-          created_at TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0, UNIQUE(path, service)
+          created_at TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0,
+          repository_url TEXT NOT NULL DEFAULT '', UNIQUE(path, service)
+        );
+        CREATE TABLE IF NOT EXISTS trash (
+          id INTEGER PRIMARY KEY, original TEXT NOT NULL, stored TEXT NOT NULL,
+          created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS events (
           id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, project_id INTEGER,
           kind TEXT NOT NULL, message TEXT NOT NULL, ok INTEGER NOT NULL
         );
         """)
+        cols={row[1] for row in c.execute("PRAGMA table_info(projects)")}
+        migrated="repository_url" not in cols
+        if migrated:
+            c.execute("ALTER TABLE projects ADD COLUMN repository_url TEXT NOT NULL DEFAULT ''")
     os.chmod(DB, 0o600)
+    if migrated:
+        # One-time enrichment; never change paths/services or expose origin credentials.
+        for p in projects():
+            url=github_origin(p["path"])
+            if url:
+                with connect() as c:
+                    c.execute("UPDATE projects SET repository_url=? WHERE id=? AND repository_url=''",(url,p["id"]))
 
 def event(kind, message, project_id=None, ok=True):
     with connect() as c:
@@ -180,24 +199,178 @@ def service_info(unit):
     if IS_WINDOWS: return {"ActiveState":"unknown"} if unit else {}
     if not unit or not UNIT.fullmatch(unit):
         return {}
-    r = run(["systemctl","show","--no-pager",unit, "-p","Id","-p","ActiveState","-p","SubState","-p","UnitFileState","-p","MainPID","-p","MemoryCurrent","-p","CPUUsageNSec","-p","WorkingDirectory","-p","Description","-p","FragmentPath","-p","NRestarts","-p","User"],timeout=4)
+    r = run(["systemctl","show","--no-pager",unit, "-p","Id","-p","ActiveState","-p","SubState","-p","UnitFileState","-p","MainPID","-p","MemoryCurrent","-p","CPUUsageNSec","-p","WorkingDirectory","-p","Description","-p","FragmentPath","-p","NRestarts","-p","User","-p","ControlGroup","-p","MemoryAccounting","-p","ExecMainStartTimestampMonotonic","-p","ActiveEnterTimestampMonotonic"],timeout=4)
     if r["code"]:
         return {"ActiveState":"unknown"}
     return dict(line.split("=",1) for line in r["output"].splitlines() if "=" in line)
 
-def units():
+def numeric(value):
+    """systemd unknown values include [not set] and UINT64_MAX."""
+    try:
+        n = int(value)
+        return n if 0 <= n < 2**63 else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+def service_pids(info):
+    """Try the unit's cgroup (v2 or v1), otherwise the main process tree."""
+    main = numeric(info.get("MainPID"))
+    group = info.get("ControlGroup", "")
+    result = set()
+    if main:
+        result.add(main)
+    readable = False
+    if group.startswith("/") and group != "/" and ".." not in Path(group).parts:
+        for mount in (Path("/sys/fs/cgroup"), Path("/sys/fs/cgroup/systemd"), Path("/sys/fs/cgroup/memory")):
+            folder = mount / group.lstrip("/")
+            try:
+                if not folder.is_dir():
+                    continue
+                visited = 0
+                for directory, dirs, _ in os.walk(folder, followlinks=False):
+                    visited += 1
+                    if visited > 64:
+                        break
+                    dirs[:] = sorted(d for d in dirs if not (Path(directory)/d).is_symlink())
+                    try:
+                        raw = (Path(directory)/"cgroup.procs").read_text()
+                        readable = True
+                        result.update(int(v) for v in raw.split() if v.isdigit() and int(v)>0)
+                    except OSError:
+                        continue
+                    if len(result) >= 512:
+                        break
+                if readable:
+                    break
+            except OSError:
+                continue
+    if not readable and main:
+        # /proc is a low-overhead fallback even with memory cgroups disabled.
+        queue = collections.deque([main])
+        scanned = set()
+        while queue and len(scanned)<512:
+            pid = queue.popleft()
+            if pid in scanned:
+                continue
+            scanned.add(pid)
+            try:
+                tasks = list((Path("/proc")/str(pid)/"task").iterdir())[:64]
+            except OSError:
+                continue
+            for task in tasks:
+                try:
+                    children = (task/"children").read_text().split()
+                except OSError:
+                    continue
+                for value in children:
+                    if value.isdigit() and len(result)<512:
+                        child = int(value)
+                        if child not in result:
+                            result.add(child)
+                            queue.append(child)
+    return sorted(result)[:512]
+
+def proc_counters(info):
+    """Return summed RSS and per-process CPU ticks, with PID-reuse protection."""
+    stats = {}
+    rss = 0
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    for pid in service_pids(info):
+        try:
+            raw = (Path("/proc")/str(pid)/"stat").read_text()
+            # comm may contain spaces or ')'; parse from the final closing bracket.
+            fields = raw[raw.rfind(")")+2:].split()
+            ticks = int(fields[11])+int(fields[12])
+            started = int(fields[19])
+            pages = max(0, int(fields[21]))
+            rss += pages*page_size
+            stats[(pid,started)] = ticks
+        except (OSError, ValueError, IndexError):
+            continue
+    return (rss if stats else None), stats
+
+def cpu_percent(unit, source, counters, now):
+    """CPU percentage per core (100% = one full core)."""
+    with LOCK:
+        previous = SERVICE_CPU.get(unit)
+        value = None
+        if previous and previous[0] == source:
+            elapsed = now-previous[1]
+            if 0<=elapsed<1:
+                return previous[3]
+            if 1<=elapsed<=120:
+                if source=="systemd":
+                    delta=counters-previous[2]
+                    if delta>=0:
+                        value=delta/1e9/elapsed*100
+                else:
+                    old=previous[2]
+                    ticks=sum(n-old[k] for k,n in counters.items() if k in old and n>=old[k])
+                    if any(k in old for k in counters):
+                        value=ticks/os.sysconf("SC_CLK_TCK")/elapsed*100
+        value=round(max(0,value),1) if value is not None else None
+        SERVICE_CPU[unit]=(source,now,counters,value)
+        return value
+
+def enrich_service(unit, info):
+    if IS_WINDOWS or not unit or info.get("ActiveState")!="active":
+        with LOCK:
+            SERVICE_CPU.pop(unit,None)
+        return info
+    info=info.copy()
+    rss = numeric(info.get("MemoryCurrent"))
+    total = numeric(info.get("CPUUsageNSec"))
+    if rss is not None:
+        info["MemorySource"]="systemd"
+    if rss is None or total is None:
+        try:
+            fallback, stats=proc_counters(info)
+        except (OSError, ValueError):
+            fallback, stats=None, {}
+        if rss is None and fallback is not None:
+            info["MemoryCurrent"]=fallback
+            info["MemorySource"]="rss"
+        if total is None and stats:
+            info["CPUPercent"]=cpu_percent(unit,"proc",stats,time.monotonic())
+    if total is not None:
+        info["CPUPercent"]=cpu_percent(unit,"systemd",total,time.monotonic())
+    ts=numeric(info.get("ExecMainStartTimestampMonotonic")) or numeric(info.get("ActiveEnterTimestampMonotonic"))
+    if ts:
+        seconds=time.monotonic()-ts/1e6
+        if seconds>=0:
+            info["UptimeSeconds"]=int(seconds)
+    return info
+
+def monitored_service(unit):
+    return enrich_service(unit, service_info(unit))
+
+def port_status(port):
+    if not isinstance(port,int) or not 1<=port<=65535:
+        return None
+    try:
+        with socket.create_connection(("127.0.0.1",port),timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def units(force=False, strict=False):
     global UNIT_CACHE, UNIT_CACHE_TIME
     if IS_WINDOWS: return {}
     with LOCK:
-        if time.time()-UNIT_CACHE_TIME < 30:
+        if not force and time.time()-UNIT_CACHE_TIME < 30:
             return UNIT_CACHE.copy()
     r = run(["systemctl","list-unit-files","--type=service","--no-legend","--no-pager"],timeout=8)
+    if strict and r["code"]: raise HubError("Не вдалося перевірити systemd; видалення папки заблоковано")
     names = [line.split()[0] for line in r["output"].splitlines() if line.split() and UNIT.fullmatch(line.split()[0])]
     # Limit scanning to custom units and project-like services; avoid system services.
     names = [n for n in names if (Path("/etc/systemd/system")/n).is_file() or any(k in n.lower() for k in ("ayla","newsbot","triangle","arbitrage","rsi","funding"))]
+    names=sorted(set(names))
+    if strict and len(names)>300: raise HubError("Забагато сервісів для безпечної перевірки")
     results = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        for n, info in zip(names[:120], pool.map(service_info, names[:120])):
+        for n, info in zip(names[:300], pool.map(service_info, names[:300])):
+            if strict and info.get("ActiveState")=="unknown": raise HubError("Не вдалося перевірити "+n+"; папка не переміщена")
             results[n] = info
     with LOCK:
         UNIT_CACHE, UNIT_CACHE_TIME = results, time.time()
@@ -244,13 +417,53 @@ def discovery():
             result.append(v)
     return result
 
+def github_url(raw, detected=False):
+    """Canonical GitHub repository HTTPS URL; never include auth or query data."""
+    raw=str(raw or "").strip()
+    if not raw:
+        return ""
+    match=re.fullmatch(r"git@github\.com:([^\s]+)",raw,re.I)
+    if match:
+        path=match[1]
+    else:
+        try:
+            url=urllib.parse.urlsplit(raw)
+            if url.hostname!="github.com" or url.scheme not in ("https","ssh") or url.port is not None:
+                return ""
+            if url.query or url.fragment:
+                return ""
+            if not detected and (url.password or (url.username and not (url.scheme=="ssh" and url.username=="git"))):
+                return ""
+            path=url.path.strip("/")
+        except ValueError:
+            return ""
+    parts=path.rstrip("/").removesuffix(".git").split("/")
+    if len(parts)!=2 or any(v in (".","..") for v in parts):
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,100}",parts[0]) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}",parts[1]):
+        return ""
+    return "https://github.com/"+"/".join(parts)
+
+def github_origin(path):
+    try:
+        root=safe_root(path)
+        if not (root/".git").exists():
+            return ""
+        result=run(["git","config","--local","--get","remote.origin.url"],root,timeout=3)
+        return github_url(result["output"],detected=True) if result["code"]==0 else ""
+    except (HubError,OSError):
+        return ""
+
+
 def norm_project(data):
     name = str(data.get("name","")).strip()
     if not name or len(name)>100:
         raise HubError("Назва обов’язкова (до 100 символів)")
     path = str(safe_root(data.get("path","")))
     service = str(data.get("service","")).strip()
-    if service and (not UNIT.fullmatch(service) or service=="ayla-hub.service"):
+    if service and not service.endswith(".service"):
+        service += ".service"
+    if service and (not UNIT.fullmatch(service) or service in HUB_SERVICES):
         raise HubError("Некоректний systemd-сервіс")
     if service:
         if IS_WINDOWS: raise HubError("На Windows залиш поле systemd-сервісу порожнім")
@@ -268,18 +481,24 @@ def norm_project(data):
         raise HubError("Порт має бути числом")
     if not 0<=port<=65535:
         raise HubError("Некоректний порт")
-    return (name,path,service,port,str(data.get("category","Інше"))[:60],str(data.get("description",""))[:500],int(bool(data.get("favorite",False))))
+    raw_repo=str(data.get("repository_url","") or "").strip()
+    repository=github_url(raw_repo)
+    if raw_repo and not repository:
+        raise HubError("Вкажи посилання на GitHub-репозиторій без пароля, токена або параметрів")
+    if not repository:
+        repository=github_origin(path)
+    return (name,path,service,port,str(data.get("category","Інше"))[:60],str(data.get("description",""))[:500],int(bool(data.get("favorite",False))),repository)
 
 def save_project(data, pid=None):
     values = norm_project(data)
     try:
         with connect() as c:
             if pid is None:
-                cur = c.execute("INSERT INTO projects(name,path,service,port,category,description,favorite,created_at) VALUES(?,?,?,?,?,?,?,?)", (*values,stamp()))
+                cur = c.execute("INSERT INTO projects(name,path,service,port,category,description,favorite,repository_url,created_at) VALUES(?,?,?,?,?,?,?,?,?)", (*values,stamp()))
                 pid=cur.lastrowid
             else:
                 project(pid)
-                c.execute("UPDATE projects SET name=?,path=?,service=?,port=?,category=?,description=?,favorite=? WHERE id=?", (*values,pid))
+                c.execute("UPDATE projects SET name=?,path=?,service=?,port=?,category=?,description=?,favorite=?,repository_url=? WHERE id=?", (*values,pid))
     except sqlite3.IntegrityError:
         raise HubError("Цю папку з таким сервісом вже додано")
     event("project","Збережено проєкт "+values[0],pid)
@@ -361,9 +580,12 @@ def snapshot():
     # One systemctl call per distinct service, bounded parallelism.
     service_names=set(p["service"] for p in ps if p["service"])
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        infos=dict(zip(service_names,pool.map(service_info,service_names)))
+        infos=dict(zip(service_names,pool.map(monitored_service,service_names)))
+        ports=set(p["port"] for p in ps if p["port"])
+        port_results=dict(zip(ports,pool.map(port_status,ports)))
     for p in ps:
         p["status"]=infos.get(p["service"],{})
+        p["port_open"]=port_results.get(p["port"])
     with LOCK:
         history=list(HISTORY)
     with connect() as c:
@@ -553,9 +775,12 @@ def db_scan(p):
     return result[:100]
 
 def service_action(p, action):
+    return guarded("unit:"+p["service"],lambda:_service_action(p,action))
+
+def _service_action(p, action):
     if IS_WINDOWS: raise HubError("Systemd доступний тільки на Linux / Raspberry Pi")
     unit=p["service"]
-    if not unit or not UNIT.fullmatch(unit) or unit=="ayla-hub.service": raise HubError("Сервіс не налаштовано")
+    if not unit or not UNIT.fullmatch(unit) or unit in HUB_SERVICES: raise HubError("Сервіс не налаштовано")
     if action not in {"start","stop","restart","enable","disable"}: raise HubError("Невідома операція")
     info=service_info(unit)
     if info.get("User") != pwd.getpwuid(os.getuid()).pw_name or os.getuid() == 0:
@@ -569,6 +794,151 @@ def service_action(p, action):
     r=run(["sudo","-n","/usr/bin/systemctl",action,unit],timeout=35)
     event("service",action+" "+unit,p["id"],r["code"]==0)
     return r
+
+def local_unit(unit, info):
+    """Only manage custom units for this user's allowed project directories."""
+    if IS_WINDOWS or not UNIT.fullmatch(unit) or unit in HUB_SERVICES:
+        return None
+    if os.getuid()==0 or info.get("User")!=pwd.getpwuid(os.getuid()).pw_name:
+        return None
+    fragment=Path(info.get("FragmentPath") or "/")
+    try:
+        if not fragment.is_relative_to("/etc/systemd/system") or not fragment.is_file() or fragment.stat().st_uid!=0 or os.access(fragment,os.W_OK):
+            return None
+        return safe_root(info.get("WorkingDirectory",""))
+    except (HubError,OSError):
+        return None
+
+def catalog():
+    all_units=units(force=True)
+    registered=projects()
+    registered_units={p["service"]:p for p in registered if p["service"]}
+    directories={}
+    for p in registered:
+        directories[p["path"]]={"name":p["name"],"path":p["path"],"registered":True}
+    result=[]
+    for unit,info in all_units.items():
+        folder=local_unit(unit,info)
+        # Show known custom units with their state even if not eligible to control.
+        if unit in HUB_SERVICES: continue
+        wd=info.get("WorkingDirectory","")
+        try:
+            path=safe_root(wd)
+            directories.setdefault(str(path),{"name":path.name,"path":str(path),"registered":False})
+        except (HubError,OSError):
+            path=None
+        result.append({"unit":unit,"path":str(path) if path else wd,"status":enrich_service(unit,info),
+                       "manageable":bool(folder),"registered":unit in registered_units})
+    for p in discovery():
+        directories.setdefault(p["path"],{"name":p["name"],"path":p["path"],"registered":False})
+    with connect() as c:
+        trash=[dict(row) for row in c.execute("SELECT id,original,created_at FROM trash ORDER BY id DESC LIMIT 200")]
+    return {"services":result,"folders":sorted(directories.values(),key=lambda x:x["name"].lower()),"trash":trash}
+
+def catalog_service(data):
+    if IS_WINDOWS: raise HubError("Systemd доступний тільки на Linux")
+    unit=str(data.get("unit","")).strip()
+    if not unit.endswith(".service"): unit+=".service"
+    if not UNIT.fullmatch(unit) or unit in HUB_SERVICES: raise HubError("Некоректний сервіс")
+    info=service_info(unit)
+    folder=local_unit(unit,info)
+    if folder is None:
+        raise HubError("Керувати можна лише локальним сервісом користувача Hub у дозволеній папці")
+    record=next((p for p in projects() if p["service"]==unit),None)
+    pid=record["id"] if record else None
+    op=data.get("op")
+    if op=="delete":
+        if data.get("confirm")!=unit:
+            raise HubError("Підтверди повну назву сервісу")
+        if info.get("ActiveState")!="inactive" or info.get("UnitFileState")!="disabled":
+            raise HubError("Спочатку зупини сервіс і вимкни автозапуск (статус inactive / disabled)")
+        result=guarded("unit:"+unit,lambda:run(["sudo","-n","/usr/local/sbin/ayla-hub-2027-remove-unit",unit],timeout=25))
+        event("service","Архівування unit "+unit,pid,result["code"]==0)
+        if result["code"]==0:
+            with connect() as c:
+                c.execute("UPDATE OR IGNORE projects SET service='' WHERE service=?",(unit,))
+            with LOCK:
+                global UNIT_CACHE_TIME
+                UNIT_CACHE_TIME=0
+        return result
+    return service_action({"id":pid,"service":unit,"path":str(folder)},op)
+
+def trash_folder(data):
+    path=safe_root(data.get("path",""))
+    if data.get("confirm")!=str(path):
+        raise HubError("Підтверди повний шлях папки")
+    # Only recognized, unregistered project folders are eligible.
+    known={str(p["path"]) for p in discovery()}
+    if str(path) not in known:
+        raise HubError("Спочатку вилучи проєкт із реєстру Hub; папка має бути знайдена як окремий проєкт")
+    for p in projects():
+        root=Path(p["path"]).resolve()
+        if root==path or root.is_relative_to(path) or path.is_relative_to(root):
+            raise HubError("Папка належить до зареєстрованого проєкту: "+p["name"])
+    if not IS_WINDOWS:
+        for unit,info in units(force=True,strict=True).items():
+            wd=info.get("WorkingDirectory","")
+            if wd:
+                try:
+                    work=Path(wd).resolve()
+                    if work==path or work.is_relative_to(path):
+                        raise HubError("Спочатку прибери прив’язаний systemd-сервіс: "+unit)
+                except OSError:
+                    raise HubError("Не вдалося безпечно перевірити "+unit)
+            # Check command even if WorkingDirectory is absent or outside this directory.
+            command=run(["systemctl","show","--no-pager",unit,"-p","ExecStart","--value"],timeout=4)
+            if command["code"]:
+                raise HubError("Не вдалося перевірити команди сервісу "+unit)
+            if str(path) in command["output"]:
+                raise HubError("Папку використовує systemd-сервіс: "+unit)
+        # Detect processes started manually in the folder.
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit(): continue
+            try:
+                cwd=(entry/"cwd").resolve(strict=True)
+                if cwd==path or cwd.is_relative_to(path):
+                    raise HubError("Зупини процес PID "+entry.name+" перед переміщенням папки")
+            except OSError:
+                continue
+    root=next(Path(r).resolve() for r in cfg()["roots"] if path.is_relative_to(Path(r).resolve()))
+    trash=root/".ayla_hub_trash"
+    if trash.is_symlink(): raise HubError("Кошик не може бути символічним посиланням")
+    trash.mkdir(mode=0o700,exist_ok=True)
+    stored=trash/(path.name+"-"+dt.datetime.now().strftime("%Y%m%d-%H%M%S")+"-"+secrets.token_hex(4))
+    path.rename(stored)
+    try:
+        with connect() as c:
+            c.execute("INSERT INTO trash(original,stored,created_at) VALUES(?,?,?)",(str(path),str(stored),stamp()))
+    except Exception:
+        stored.rename(path)
+        raise
+    event("folder","Переміщено до кошика: "+str(path))
+    return {"message":"Папку переміщено до кошика. Її можна відновити."}
+
+def restore_folder(data):
+    try: ident=int(data.get("id"))
+    except (ValueError,TypeError): raise HubError("Некоректний ID")
+    with connect() as c:
+        row=c.execute("SELECT * FROM trash WHERE id=?",(ident,)).fetchone()
+    if row is None: raise HubError("Копії в кошику не знайдено",404)
+    path=safe_root(row["original"],exists=False)
+    if data.get("confirm")!=str(path): raise HubError("Підтверди повний шлях відновлення")
+    if path.exists() or not path.parent.is_dir(): raise HubError("Шлях вже існує або батьківська папка відсутня")
+    stored=Path(row["stored"])
+    if stored.is_symlink() or not stored.is_dir():
+        raise HubError("Папки в кошику немає")
+    roots=[Path(r).resolve()/".ayla_hub_trash" for r in cfg()["roots"]]
+    if not any(stored.resolve().parent==r and not r.is_symlink() for r in roots):
+        raise HubError("Некоректний шлях кошика")
+    stored.rename(path)
+    try:
+        with connect() as c: c.execute("DELETE FROM trash WHERE id=?",(ident,))
+    except Exception:
+        path.rename(stored)
+        raise
+    event("folder","Відновлено: "+str(path))
+    return {"message":"Папку відновлено"}
+
 
 def create_project(data):
     root=Path(cfg()["roots"][0]).resolve()
@@ -602,7 +972,7 @@ def auth_hash(password,salt):
     return hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(salt),350_000).hex()
 
 class Handler(BaseHTTPRequestHandler):
-    server_version="AylaHub/1.0"
+    server_version="AylaHub2027/1.1"
     def log_message(self,fmt,*args):
         # Never log request bodies or passwords.
         print("%s %s"%(self.client_address[0],fmt%args),flush=True)
@@ -692,11 +1062,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({"ok":True},cookie="ayla_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); return
             if path=="/api/dashboard" and method=="GET": out=snapshot()
             elif path=="/api/discovery" and method=="GET": out=discovery()
-            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.0","since":START}
+            elif path=="/api/catalog" and method=="GET": out=catalog()
+            elif path=="/api/catalog/service" and method=="POST": out=guarded("catalog",lambda:catalog_service(data))
+            elif path=="/api/catalog/trash" and method=="POST": out=guarded("catalog",lambda:trash_folder(data))
+            elif path=="/api/catalog/restore" and method=="POST": out=guarded("catalog",lambda:restore_folder(data))
+            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.1","since":START}
             elif path=="/api/projects" and method=="POST": out=save_project(data)
             elif path=="/api/projects/create" and method=="POST": out=guarded("create",lambda:create_project(data))
             elif path=="/api/export" and method=="GET":
-                out={"version":"1.0","exported_at":stamp(),"projects":projects()}
+                out={"version":"1.1","exported_at":stamp(),"projects":projects()}
             elif path=="/api/events" and method=="GET":
                 with connect() as c: out=[dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 200")]
             elif path.startswith("/api/p/"):
@@ -704,7 +1078,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not m: raise HubError("Не знайдено",404)
                 pid=int(m[1]); action=m[2]; p=project(pid)
                 if method=="GET":
-                    if action=="detail": out={**p,"status":service_info(p["service"])}
+                    if action=="detail": out={**p,"status":monitored_service(p["service"]),"port_open":port_status(p["port"])}
                     elif action=="files": out=walk_files(p,q.get("path",""))
                     elif action=="file": out=file_read(p,q.get("path",""))
                     elif action=="logs":
@@ -760,7 +1134,7 @@ class Server(ThreadingHTTPServer):
 
 def main():
     a=argparse.ArgumentParser()
-    a.add_argument("--configure",action="store_true"); a.add_argument("--host",default="127.0.0.1" if IS_WINDOWS else "0.0.0.0"); a.add_argument("--port",type=int,default=8200)
+    a.add_argument("--configure",action="store_true"); a.add_argument("--host",default="127.0.0.1" if IS_WINDOWS else "0.0.0.0"); a.add_argument("--port",type=int,default=8100 if IS_WINDOWS else 8200)
     a.add_argument("--root",action="append")
     a.add_argument("--password-reset",action="store_true")
     args=a.parse_args()

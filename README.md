@@ -1,28 +1,93 @@
-# Ayla Hub 1.0
+# Ayla Hub 2027 — v1.1 Control Center
 
 Легкий локальний центр управління проєктами на Raspberry Pi 4. Український
 адаптивний інтерфейс, темна/світла теми, Python 3.10+, HTML/CSS/JS,
 вбудований SQLite. Не потребує Docker, Node.js, pip або зовнішньої CDN.
 
+## Оновлення 1.1 для існуючого Ayla Hub 2027
+
+Збережи каталог data/. Не накладай патч на старий окремий проект ayla_hub.
+Зупини тільки новий сервіс, зроби резервну копію та розпакуй патч:
+
+    sudo systemctl stop ayla-hub-2027.service
+    cd ~/ayla_hub_2027
+    tar -czf ~/ayla_hub_2027_data_backup.tar.gz data
+    unzip -o ~/Ayla_Hub_2027_v1.1_Control_Center_PATCH.zip
+    chmod +x install_service.sh allow_service.sh uninstall_service.sh remove_unit.sh
+    sudo systemctl start ayla-hub-2027.service
+
+Відкрий http://IP_RPI:8200 та натисни Ctrl+F5. Міграція додасть поля GitHub
+та кошик у наявній БД, не видаляючи проєкти. Не перевстановлюй службу,
+якщо вона вже створена вручну. Новий install_service.sh працює тільки
+з ayla-hub-2027.service, портом 8200 і відмовляється замінювати unit іншого
+каталогу або з drop-in. Старий Hub залишається окремим.
+
+### Сервіси та папки (незареєстровані проєкти)
+
+Для управління усіма знайденими локальними unit-сервісами виконай один раз:
+
+    cd ~/ayla_hub_2027
+    ./allow_service.sh --all
+
+Перевір список і підтвердь. Скрипт видає точні sudoers-права для конкретних
+сервісів, не загальний sudo. Можна дозволяти окремо: ./allow_service.sh ayla-rsi-hunter.
+Імена з .service і без нього приймаються однаково. Доступні лише локальні
+root-owned unit-файли під /etc/systemd/system, що працюють із User=pi
+(фактичний користувач Hub) та WorkingDirectory у його домашній папці.
+Системні/root-сервіси і обидва Ayla Hub захищені від змін. Якщо сервіс
+неможливо перевірити, доступний лише перегляд або він не відображається.
+
+Видалення unit: спочатку Stop і Disable, після чого ввести повну назву
+сервісу. Helper перевіряє User, WorkingDirectory, inactive/disabled, власника,
+звичайний unit-файл без symlink і drop-in; архівує unit у
+/var/backups/ayla-hub-2027-units/ та видаляє тільки конфігурацію systemd.
+Папка і БД не видаляються. Restore unit виконується вручну через SSH.
+
+Видалення папок: спочатку вилучи запис з Hub (якщо є) та прибери прив'язаний
+unit. У вкладці Папки вибери "До кошика" і підтвердь повний шлях. Hub
+перевірить відомі локальні сервіси та доступні робочі каталоги процесів.
+Це не гарантує виявлення всіх зовнішніх залежностей чи відкритих файлів:
+зупини бот перед операцією. Файли не видаляються фізично, папка переміщується
+в прихований .ayla_hub_trash/ у корені проєктів. Вкладка Кошик відновить
+папку на попередньому вільному шляху. Реєстр і unit автоматично не
+відновлюються. Автоматичного очищення кошика немає.
+
+### Моніторинг та GitHub
+
+- RAM: MemoryCurrent, а якщо недоступний — RSS процесів з cgroup або дерева
+  MainPID. Символ ≈ означає приблизну суму RSS, спільні сторінки можуть
+  враховуватися двічі. Налаштування cgroups не змінюються.
+- CPU: інтервальне значення; 100% — одне повністю зайняте ядро; перший
+  показник після другого опитування (~12 секунд).
+- Час роботи, кількість рестартів і TCP-доступність порту 127.0.0.1 (не HTTP
+  health check). Сервіс, прив'язаний тільки до LAN-адреси, може бути
+  позначено недоступним.
+- Посилання GitHub можна вказати вручну в налаштуваннях. Автоматично
+  заповнюється з локального remote origin (за можливості), без мережевих
+  запитів, auth-даних або зміни Git. Посилання є на картці та в Git.
+- У Windows port 8100 за замовчуванням, у Linux 8200.
+- Тест нових сценаріїв: python3 tests/test_2027.py. Права sudoers, видалення
+  unit, systemd/cgroup і браузер треба перевірити на реальній RPi4.
+  Перший тест видалення виконуй на непотрібному тестовому боті.
+
 ## 1. Встановлення на Raspberry Pi
 
-Розпакуй архів так, щоб у папці `~/ayla_hub` були `hub.py`,
+Розпакуй архів так, щоб у папці `~/ayla_hub_2027` були `hub.py`,
 `install_service.sh`, `static/`. Не розпаковуй поверх папки іншого бота.
 
 З Windows можна перенести архів на RPi через WinSCP або PowerShell (підстав
 реальний IP):
 
 ```powershell
-scp .\Ayla_Hub_v1.0_FULL.zip pi@192.168.1.100:/home/pi/
+scp .\Ayla_Hub_2027_v1.1_Control_Center_PATCH.zip pi@192.168.1.100:/home/pi/
 ```
 
 На RPi:
 
 ```bash
-cd ~
-unzip Ayla_Hub_v1.0_FULL.zip
-cd ~/ayla_hub
-chmod +x install_service.sh allow_service.sh uninstall_service.sh
+cd ~/ayla_hub_2027
+# Патч 1.1 має бути вже розпаковано у цю папку поверх базової версії.
+chmod +x install_service.sh allow_service.sh uninstall_service.sh remove_unit.sh
 ./install_service.sh
 ```
 
@@ -33,7 +98,7 @@ chmod +x install_service.sh allow_service.sh uninstall_service.sh
 Відкрий на комп'ютері або телефоні в локальній мережі:
 
 ```text
-http://IP_RPI:8100
+http://IP_RPI:8200
 ```
 
 Дізнатися IP: `hostname -I`. Якщо порт зайнятий, встанови інший:
@@ -52,10 +117,10 @@ AYLA_HUB_HOST=127.0.0.1 ./install_service.sh
 На своєму ПК встанови тунель:
 
 ```powershell
-ssh -L 8100:127.0.0.1:8100 pi@IP_RPI
+ssh -L 8200:127.0.0.1:8200 pi@IP_RPI
 ```
 
-Відкрий `http://127.0.0.1:8100`. Зверни увагу: кнопки вебінтерфейсів інших
+Відкрий `http://127.0.0.1:8200`. Зверни увагу: кнопки вебінтерфейсів інших
 ботів використовують ім'я/IP хоста Hub та їхні порти; через SSH-тунель
 окремі порти ботів також потрібно пробросити, або відкрити їх напряму в LAN.
 
@@ -87,7 +152,7 @@ ss -ltn
 сервісу, яким хочеш керувати, один раз виконай:
 
 ```bash
-cd ~/ayla_hub
+cd ~/ayla_hub_2027
 ./allow_service.sh НАЗВА.service
 ```
 
@@ -113,7 +178,7 @@ journalctl -u НАЗВА.service -n 20 --no-pager
 
 ```bash
 sudo usermod -aG systemd-journal "$(id -un)"
-sudo systemctl restart ayla-hub
+sudo systemctl restart ayla-hub-2027.service
 ```
 
 Перевір повідомлення в самій вкладці «Логи»; доступ залежить від твоєї
@@ -224,31 +289,31 @@ WantedBy=multi-user.target
 Зміна пароля:
 
 ```bash
-cd ~/ayla_hub
+cd ~/ayla_hub_2027
 python3 hub.py --password-reset
-sudo systemctl restart ayla-hub
+sudo systemctl restart ayla-hub-2027.service
 ```
 
 Перегляд стану:
 
 ```bash
-systemctl status ayla-hub --no-pager
-journalctl -u ayla-hub -n 100 --no-pager
+systemctl status ayla-hub-2027.service --no-pager
+journalctl -u ayla-hub-2027.service -n 100 --no-pager
 ```
 
 Резервне копіювання всього Hub (включаючи локальний пароль-хеш, реєстр
 та копії файлів; архів тримай приватним):
 
 ```bash
-sudo systemctl stop ayla-hub
-cd ~/ayla_hub
-tar -czf ~/ayla_hub_data_backup.tar.gz data
-sudo systemctl start ayla-hub
+sudo systemctl stop ayla-hub-2027.service
+cd ~/ayla_hub_2027
+tar -czf ~/ayla_hub_2027_data_backup.tar.gz data
+sudo systemctl start ayla-hub-2027.service
 ```
 
 Не клади `data/` у публічний Git. Для оновлення Hub спочатку зроби копію
 `data/`, зупини лише сервіс Hub, онови файли з нового архіву, потім
-`sudo systemctl start ayla-hub`. Не видаляй `data/` і не чіпай інші боти.
+`sudo systemctl start ayla-hub-2027.service`. Не видаляй `data/` і не чіпай інші боти.
 
 Видалити лише автозапуск Hub: `./uninstall_service.sh`. За потреби
 окремо скасуй створені правила `/etc/sudoers.d/ayla-hub-*`. Проєкти та
@@ -257,7 +322,7 @@ sudo systemctl start ayla-hub
 Тест:
 
 ```bash
-cd ~/ayla_hub
+cd ~/ayla_hub_2027
 python3 tests/test_hub.py
 ```
 

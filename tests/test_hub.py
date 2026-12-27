@@ -31,6 +31,7 @@ class Integration(unittest.TestCase):
             c.execute("CREATE TABLE demo(id INTEGER, label TEXT)")
             c.execute("INSERT INTO demo VALUES(1,'test')")
         subprocess.run(["git","init","-q",str(cls.p)],check=True)
+        subprocess.run(["git","-C",str(cls.p),"remote","add","origin","https://synthetic-test-token@github.com/example/test-bot.git"],check=True)
         data=Path(cls.tmp.name)/"hubdata"; data.mkdir()
         salt="0123456789abcdef"*2
         (data/"config.json").write_text(json.dumps({"roots":[str(cls.root)],"allow_terminal":False,"salt":salt,
@@ -76,6 +77,12 @@ class Integration(unittest.TestCase):
         self.call("projects",{"name":"bad","path":str(self.p)},csrf=False,status=403)
         p=self.call("projects",{"name":"Sample","path":str(self.p),"port":8101,"category":"Трейдинг"})
         type(self).pid=p["id"]
+        self.assertEqual(p["repository_url"],"https://github.com/example/test-bot")
+        self.call(f"p/{p['id']}/edit",{"name":"Sample","path":str(self.p),"repository_url":"https://user:pass@github.com/example/test-bot"},status=400)
+        edited=self.call(f"p/{p['id']}/edit",{"name":"Sample","path":str(self.p),"port":8101,"repository_url":"https://github.com/example/manual"})
+        self.assertEqual(edited["repository_url"],"https://github.com/example/manual")
+        self.assertIn("folders",self.call("catalog"))
+        self.call("catalog/service",{"unit":"ayla-hub-2027.service","op":"delete","confirm":"ayla-hub-2027.service"},status=400)
         self.assertEqual(self.call("dashboard")["projects"][0]["name"],"Sample")
     def test_02_files(self):
         prefix=f"p/{self.pid}/"
