@@ -1,0 +1,120 @@
+import hashlib
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+HUB = Path(__file__).resolve().parents[1]
+PASSWORD = "test-pass-very-long"
+
+class Integration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp=tempfile.TemporaryDirectory()
+        cls.root=Path(cls.tmp.name)/"projects"
+        cls.root.mkdir()
+        cls.p=cls.root/"sample"
+        cls.p.mkdir()
+        (cls.p/"main.py").write_text("print('original')\n")
+        (cls.p/".env").write_text("SECRET_TOKEN=example")
+        (cls.p/"config.json").write_text('{"a":1}')
+        (cls.p/"link").symlink_to("/etc/passwd")
+        with sqlite3.connect(cls.p/"test.sqlite") as c:
+            c.execute("CREATE TABLE demo(id INTEGER, label TEXT)")
+            c.execute("INSERT INTO demo VALUES(1,'test')")
+        subprocess.run(["git","init","-q",str(cls.p)],check=True)
+        data=Path(cls.tmp.name)/"hubdata"; data.mkdir()
+        salt="0123456789abcdef"*2
+        (data/"config.json").write_text(json.dumps({"roots":[str(cls.root)],"allow_terminal":False,"salt":salt,
+            "password_hash":hashlib.pbkdf2_hmac("sha256",PASSWORD.encode(),bytes.fromhex(salt),350000).hex()}))
+        with socket.socket() as s:
+            s.bind(("127.0.0.1",0)); cls.port=s.getsockname()[1]
+        cls.base=f"http://127.0.0.1:{cls.port}"
+        cls.proc=subprocess.Popen(["python3",str(HUB/"hub.py"),"--host","127.0.0.1","--port",str(cls.port)],
+          env={**os.environ,"AYLA_HUB_DATA":str(data)},stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        cls.client=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        cls.csrf=""
+        for _ in range(50):
+            try: urllib.request.urlopen(cls.base+"/",timeout=1).close();break
+            except OSError: time.sleep(.1)
+        else: raise RuntimeError("Hub failed to start")
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate(); cls.proc.wait(timeout=5); cls.tmp.cleanup()
+    @classmethod
+    def call(cls,path,body=None,csrf=True,status=200):
+        headers={}
+        if body is not None:
+            headers["Content-Type"]="application/json"
+            if csrf: headers["X-CSRF-Token"]=cls.csrf
+        req=urllib.request.Request(cls.base+"/api/"+path,data=None if body is None else json.dumps(body).encode(),headers=headers)
+        try:
+            r=cls.client.open(req,timeout=30)
+        except urllib.error.HTTPError as e: r=e
+        with r:
+            result=json.load(r)
+            if r.status!=status: raise AssertionError((path,r.status,status,result))
+            return result
+
+    def test_01_auth_discovery(self):
+        self.call("dashboard",status=401)
+        self.assertFalse(self.call("session")["authenticated"])
+        self.call("login",{"password":"wrong"},status=401)
+        type(self).csrf=self.call("login",{"password":PASSWORD})["csrf"]
+        self.assertTrue(self.call("session")["authenticated"])
+        found=self.call("discovery")
+        self.assertIn(str(self.p),[p["path"] for p in found])
+        self.call("projects",{"name":"bad","path":"/etc"},status=403)
+        self.call("projects",{"name":"bad","path":str(self.p)},csrf=False,status=403)
+        p=self.call("projects",{"name":"Sample","path":str(self.p),"port":8101,"category":"Трейдинг"})
+        type(self).pid=p["id"]
+        self.assertEqual(self.call("dashboard")["projects"][0]["name"],"Sample")
+    def test_02_files(self):
+        prefix=f"p/{self.pid}/"
+        listing=self.call(prefix+"files")
+        self.assertNotIn(".env",[x["name"] for x in listing])
+        self.call(prefix+"file?path=.env",status=403)
+        self.call(prefix+"file?path=link",status=403)
+        self.call(prefix+"file?path=../other",status=403)
+        f=self.call(prefix+"file?path=main.py")
+        self.call(prefix+"file",{"path":"main.py","sha":f["sha"],"content":"def bad("},status=400)
+        self.call(prefix+"file",{"path":"main.py","sha":"wrong","content":"print('new')"},status=409)
+        self.call(prefix+"file",{"path":"main.py","sha":f["sha"],"content":"print('new')\n"})
+        self.assertEqual((self.p/"main.py").read_text(),"print('new')\n")
+        self.assertTrue(list(Path(self.tmp.name).glob("hubdata/backups/*/*/main.py")))
+        backup=self.call(prefix+"backups")[0]
+        self.assertEqual(self.call(prefix+"backup?id="+backup["id"])["backup_content"],"print('original')\n")
+        export=self.call("export")
+        self.assertEqual(export["projects"][0]["name"],"Sample")
+        self.assertNotIn("password_hash",export)
+    def test_03_db_git_commands(self):
+        prefix=f"p/{self.pid}/"
+        self.assertEqual(self.call(prefix+"databases")[0]["path"],"test.sqlite")
+        info=self.call(prefix+"db",{"op":"info","path":"test.sqlite"})
+        self.assertEqual(info["tables"],["demo"])
+        query=self.call(prefix+"db",{"op":"query","path":"test.sqlite","sql":"SELECT * FROM demo"})
+        self.assertEqual(query["rows"],[[1,"test"]])
+        self.call(prefix+"db",{"op":"query","path":"test.sqlite","sql":"WITH x AS (SELECT 1) DELETE FROM demo"},status=400)
+        self.call(prefix+"db",{"op":"query","path":"test.sqlite","sql":"ATTACH DATABASE '/tmp/abc' AS abc"},status=400)
+        self.assertIn("path",self.call(prefix+"db",{"op":"backup","path":"test.sqlite"}))
+        self.assertEqual(self.call(prefix+"git?op=status")["code"],0)
+        self.call(prefix+"git",{"op":"pull"},status=409)
+        self.call(prefix+"terminal",{"op":"custom","command":"echo no"},status=400)
+        self.assertEqual(self.call(prefix+"terminal",{"op":"python"})["code"],0)
+    def test_04_create_remove(self):
+        p=self.call("projects/create",{"name":"New","slug":"new","source":"empty"})
+        self.assertTrue((self.root/"new").is_dir())
+        self.call(f"p/{p['id']}/remove",{})
+        self.assertTrue((self.root/"new").is_dir())
+        self.call("logout",{})
+        self.call("dashboard",status=401)
+
+if __name__=="__main__":unittest.main(verbosity=2)
