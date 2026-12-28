@@ -20,6 +20,7 @@ import secrets
 import shutil
 import sqlite3
 import socket
+import ipaddress
 import subprocess
 import tempfile
 import threading
@@ -79,7 +80,7 @@ def init():
           service TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 0,
           category TEXT NOT NULL DEFAULT 'Інше', description TEXT NOT NULL DEFAULT '',
           created_at TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0,
-          repository_url TEXT NOT NULL DEFAULT '', UNIQUE(path, service)
+          repository_url TEXT NOT NULL DEFAULT '', telegram_url TEXT NOT NULL DEFAULT '', UNIQUE(path, service)
         );
         CREATE TABLE IF NOT EXISTS trash (
           id INTEGER PRIMARY KEY, original TEXT NOT NULL, stored TEXT NOT NULL,
@@ -94,6 +95,8 @@ def init():
         migrated="repository_url" not in cols
         if migrated:
             c.execute("ALTER TABLE projects ADD COLUMN repository_url TEXT NOT NULL DEFAULT ''")
+        if "telegram_url" not in cols:
+            c.execute("ALTER TABLE projects ADD COLUMN telegram_url TEXT NOT NULL DEFAULT ''")
     os.chmod(DB, 0o600)
     if migrated:
         # One-time enrichment; never change paths/services or expose origin credentials.
@@ -354,6 +357,99 @@ def port_status(port):
         return False
 
 
+def proc_tcp_index(proc_root=Path("/proc")):
+    """Read listening TCP sockets once, indexed by socket inode (Linux)."""
+    if IS_WINDOWS:
+        return {}
+    sockets={}
+    for table, family in (("tcp",socket.AF_INET),("tcp6",socket.AF_INET6)):
+        try:
+            with (proc_root/"net"/table).open() as f:
+                for line in f:
+                    fields=line.split()
+                    if len(fields)<10 or fields[3]!="0A" or not fields[9].isdigit():
+                        continue
+                    try:
+                        raw,port_hex=fields[1].split(":")
+                        packed=bytes.fromhex(raw)
+                        if len(packed)!=(4 if family==socket.AF_INET else 16):
+                            continue
+                        # The kernel formats each 32-bit address word in host byte order.
+                        if sys.byteorder=="little":
+                            packed=b"".join(packed[i:i+4][::-1] for i in range(0,len(packed),4))
+                        ip=ipaddress.ip_address(socket.inet_ntop(family,packed))
+                        if isinstance(ip,ipaddress.IPv6Address) and ip.ipv4_mapped:
+                            ip=ip.ipv4_mapped
+                        port=int(port_hex,16)
+                        if port<=0 or port>65535:
+                            continue
+                        sockets.setdefault(fields[9],[]).append({
+                            "port":port,"address":str(ip),
+                            "local_only":ip.is_loopback,"wildcard":ip.is_unspecified})
+                    except (OSError,ValueError,IndexError):
+                        continue
+        except OSError:
+            continue
+    return sockets
+
+def detected_ports(info, sockets, proc_root=Path("/proc")):
+    """Match socket inodes to actual unit processes; no network port scanning."""
+    if IS_WINDOWS or info.get("ActiveState")!="active" or not sockets:
+        return []
+    found={}
+    for pid in service_pids(info):
+        try:
+            with os.scandir(proc_root/str(pid)/"fd") as entries:
+                for idx,entry in enumerate(entries):
+                    if idx>=2048: break
+                    try:
+                        target=os.readlink(entry.path)
+                    except OSError:
+                        continue
+                    if not target.startswith("socket:[") or not target.endswith("]"):
+                        continue
+                    for row in sockets.get(target[8:-1],()):
+                        port=row["port"]
+                        item=found.setdefault(port,{"port":port,"addresses":set(),"local_only":True})
+                        item["addresses"].add(row["address"])
+                        item["local_only"]=item["local_only"] and row["local_only"]
+        except OSError:
+            continue
+    return [{**v,"addresses":sorted(v["addresses"])} for _,v in sorted(found.items())][:32]
+
+def project_port_data(port, ports, probe=None):
+    """Persist manual settings only. Auto-select one unambiguous LAN listener."""
+    manual=int(port or 0)
+    external=[v for v in ports if not v["local_only"]]
+    source="manual" if manual else "auto" if len(external)==1 else "multiple" if len(external)>1 else "local" if ports else "none"
+    effective=manual or (external[0]["port"] if source=="auto" else 0)
+    matching=next((v for v in ports if v["port"]==effective),None)
+    return {
+        "detected_ports":ports,"effective_port":effective,"port_source":source,
+        "port_local_only":bool(matching and matching["local_only"]),
+        "port_owner_match":bool(matching) if ports and effective else None,
+        "port_open":True if matching else probe if effective else None
+    }
+
+def inspect_project_ports(service,path):
+    if IS_WINDOWS: return project_port_data(0,[])
+    p=safe_root(path)
+    unit=str(service or "").strip()
+    if not unit:
+        return project_port_data(0,[])
+    if not unit.endswith(".service"): unit+=".service"
+    if not UNIT.fullmatch(unit) or unit in HUB_SERVICES:
+        raise HubError("Некоректний systemd-сервіс")
+    info=service_info(unit)
+    try:
+        wd=safe_root(info.get("WorkingDirectory",""))
+    except HubError:
+        raise HubError("Робоча папка сервісу не визначена або недоступна")
+    if wd!=p and not wd.is_relative_to(p):
+        raise HubError("Сервіс не належить цій папці")
+    return project_port_data(0,detected_ports(info,proc_tcp_index()))
+
+
 def units(force=False, strict=False):
     global UNIT_CACHE, UNIT_CACHE_TIME
     if IS_WINDOWS: return {}
@@ -397,7 +493,9 @@ def discovery():
                 found[str(p)] = {"path":str(p),"name":p.name,"service":"","port":0}
             except (HubError,OSError):
                 continue
-    for unit, info in units().items():
+    known_units=units()
+    sockets=proc_tcp_index()
+    for unit, info in known_units.items():
         try:
             p = safe_root(info.get("WorkingDirectory",""))
         except (HubError,OSError):
@@ -412,7 +510,7 @@ def discovery():
         if services:
             for unit in services:
                 if (k,unit) not in registered:
-                    result.append({**v,"service":unit,"name":v["name"] if len(services)==1 else unit.removesuffix(".service"),"services":[unit]})
+                    result.append({**v,"service":unit,"name":v["name"] if len(services)==1 else unit.removesuffix(".service"),"services":[unit],**project_port_data(0,detected_ports(known_units.get(unit,{}),sockets))})
         elif (k,"") not in registered:
             result.append(v)
     return result
@@ -455,6 +553,28 @@ def github_origin(path):
         return ""
 
 
+def telegram_url(raw):
+    """Accept only public username links; do not accept bot tokens or invites."""
+    raw=str(raw or "").strip()
+    if not raw: return ""
+    if raw.startswith("@"):
+        username=raw[1:]
+    elif re.fullmatch(r"[A-Za-z0-9_]{5,32}",raw):
+        username=raw
+    else:
+        if raw.lower().startswith("t.me/"): raw="https://"+raw
+        try:
+            url=urllib.parse.urlsplit(raw)
+            if url.scheme!="https" or url.hostname!="t.me" or url.username or url.password or url.port is not None or url.query or url.fragment:
+                return ""
+            username=url.path.strip("/")
+        except ValueError:
+            return ""
+    if not re.fullmatch(r"[A-Za-z0-9_]{5,32}",username):
+        return ""
+    return "https://t.me/"+username
+
+
 def norm_project(data):
     name = str(data.get("name","")).strip()
     if not name or len(name)>100:
@@ -487,18 +607,24 @@ def norm_project(data):
         raise HubError("Вкажи посилання на GitHub-репозиторій без пароля, токена або параметрів")
     if not repository:
         repository=github_origin(path)
-    return (name,path,service,port,str(data.get("category","Інше"))[:60],str(data.get("description",""))[:500],int(bool(data.get("favorite",False))),repository)
+    raw_telegram=str(data.get("telegram_url","") or "").strip()
+    telegram=telegram_url(raw_telegram)
+    if raw_telegram and not telegram:
+        raise HubError("Вкажи @username або https://t.me/username. Токен, запрошення та параметри не дозволені.")
+    return (name,path,service,port,str(data.get("category","Інше"))[:60],str(data.get("description",""))[:500],int(bool(data.get("favorite",False))),repository,telegram)
 
 def save_project(data, pid=None):
+    if pid is not None and "telegram_url" not in data:
+        data={**data,"telegram_url":project(pid).get("telegram_url","")}
     values = norm_project(data)
     try:
         with connect() as c:
             if pid is None:
-                cur = c.execute("INSERT INTO projects(name,path,service,port,category,description,favorite,repository_url,created_at) VALUES(?,?,?,?,?,?,?,?,?)", (*values,stamp()))
+                cur = c.execute("INSERT INTO projects(name,path,service,port,category,description,favorite,repository_url,telegram_url,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (*values,stamp()))
                 pid=cur.lastrowid
             else:
                 project(pid)
-                c.execute("UPDATE projects SET name=?,path=?,service=?,port=?,category=?,description=?,favorite=?,repository_url=? WHERE id=?", (*values,pid))
+                c.execute("UPDATE projects SET name=?,path=?,service=?,port=?,category=?,description=?,favorite=?,repository_url=?,telegram_url=? WHERE id=?", (*values,pid))
     except sqlite3.IntegrityError:
         raise HubError("Цю папку з таким сервісом вже додано")
     event("project","Збережено проєкт "+values[0],pid)
@@ -583,9 +709,11 @@ def snapshot():
         infos=dict(zip(service_names,pool.map(monitored_service,service_names)))
         ports=set(p["port"] for p in ps if p["port"])
         port_results=dict(zip(ports,pool.map(port_status,ports)))
+    sockets=proc_tcp_index()
+    found={unit:detected_ports(info,sockets) for unit,info in infos.items()}
     for p in ps:
         p["status"]=infos.get(p["service"],{})
-        p["port_open"]=port_results.get(p["port"])
+        p.update(project_port_data(p["port"],found.get(p["service"],[]),port_results.get(p["port"])))
     with LOCK:
         history=list(HISTORY)
     with connect() as c:
@@ -817,6 +945,7 @@ def catalog():
     for p in registered:
         directories[p["path"]]={"name":p["name"],"path":p["path"],"registered":True}
     result=[]
+    sockets=proc_tcp_index()
     for unit,info in all_units.items():
         folder=local_unit(unit,info)
         # Show known custom units with their state even if not eligible to control.
@@ -828,7 +957,8 @@ def catalog():
         except (HubError,OSError):
             path=None
         result.append({"unit":unit,"path":str(path) if path else wd,"status":enrich_service(unit,info),
-                       "manageable":bool(folder),"registered":unit in registered_units})
+                       "manageable":bool(folder),"registered":unit in registered_units,
+                       "detected_ports":detected_ports(info,sockets) if path else []})
     for p in discovery():
         directories.setdefault(p["path"],{"name":p["name"],"path":p["path"],"registered":False})
     with connect() as c:
@@ -972,7 +1102,7 @@ def auth_hash(password,salt):
     return hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(salt),350_000).hex()
 
 class Handler(BaseHTTPRequestHandler):
-    server_version="AylaHub2027/1.1"
+    server_version="AylaHub2027/1.3"
     def log_message(self,fmt,*args):
         # Never log request bodies or passwords.
         print("%s %s"%(self.client_address[0],fmt%args),flush=True)
@@ -1016,7 +1146,7 @@ class Handler(BaseHTTPRequestHandler):
             u=urllib.parse.urlsplit(self.path)
             path=u.path
             q={k:v[-1] for k,v in urllib.parse.parse_qs(u.query).items()}
-            if method=="GET" and path in {"/","/app.js","/style.css","/favicon.svg"}:
+            if method=="GET" and path in {"/","/app.js","/office.js","/style.css","/favicon.svg"}:
                 f=STATIC/("index.html" if path=="/" else path[1:])
                 raw=f.read_bytes(); self.send_response(200); self.headers_common()
                 self.send_header("Content-Type",(mimetypes.guess_type(f)[0] or "application/octet-stream")+"; charset=utf-8")
@@ -1062,15 +1192,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({"ok":True},cookie="ayla_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); return
             if path=="/api/dashboard" and method=="GET": out=snapshot()
             elif path=="/api/discovery" and method=="GET": out=discovery()
+            elif path=="/api/ports" and method=="GET": out=inspect_project_ports(q.get("service",""),q.get("path",""))
             elif path=="/api/catalog" and method=="GET": out=catalog()
             elif path=="/api/catalog/service" and method=="POST": out=guarded("catalog",lambda:catalog_service(data))
             elif path=="/api/catalog/trash" and method=="POST": out=guarded("catalog",lambda:trash_folder(data))
             elif path=="/api/catalog/restore" and method=="POST": out=guarded("catalog",lambda:restore_folder(data))
-            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.1","since":START}
+            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.3","since":START}
             elif path=="/api/projects" and method=="POST": out=save_project(data)
             elif path=="/api/projects/create" and method=="POST": out=guarded("create",lambda:create_project(data))
             elif path=="/api/export" and method=="GET":
-                out={"version":"1.1","exported_at":stamp(),"projects":projects()}
+                out={"version":"1.3","exported_at":stamp(),"projects":projects()}
             elif path=="/api/events" and method=="GET":
                 with connect() as c: out=[dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 200")]
             elif path.startswith("/api/p/"):
@@ -1078,7 +1209,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not m: raise HubError("Не знайдено",404)
                 pid=int(m[1]); action=m[2]; p=project(pid)
                 if method=="GET":
-                    if action=="detail": out={**p,"status":monitored_service(p["service"]),"port_open":port_status(p["port"])}
+                    if action=="detail":
+                        info=monitored_service(p["service"])
+                        out={**p,"status":info,**project_port_data(p["port"],detected_ports(info,proc_tcp_index()),port_status(p["port"]))}
                     elif action=="files": out=walk_files(p,q.get("path",""))
                     elif action=="file": out=file_read(p,q.get("path",""))
                     elif action=="logs":

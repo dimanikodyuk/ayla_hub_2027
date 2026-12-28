@@ -67,10 +67,17 @@ class Integration(unittest.TestCase):
 
     def test_01_auth_discovery(self):
         self.call("dashboard",status=401)
+        self.call("ports",status=401)
         self.assertFalse(self.call("session")["authenticated"])
         self.call("login",{"password":"wrong"},status=401)
         type(self).csrf=self.call("login",{"password":PASSWORD})["csrf"]
         self.assertTrue(self.call("session")["authenticated"])
+        self.assertEqual(self.call("config")["hub_version"],"1.3")
+        with urllib.request.urlopen(self.base+"/office.js?v=1.3") as response:
+            self.assertIn(b"AylaOffice",response.read())
+            self.assertIn("script-src 'self'",response.headers["Content-Security-Policy"])
+        with urllib.request.urlopen(self.base+"/") as response:
+            self.assertIn(b'/office.js?v=1.3',response.read())
         found=self.call("discovery")
         self.assertIn(str(self.p),[p["path"] for p in found])
         self.call("projects",{"name":"bad","path":"/etc"},status=403)
@@ -81,6 +88,11 @@ class Integration(unittest.TestCase):
         self.call(f"p/{p['id']}/edit",{"name":"Sample","path":str(self.p),"repository_url":"https://user:pass@github.com/example/test-bot"},status=400)
         edited=self.call(f"p/{p['id']}/edit",{"name":"Sample","path":str(self.p),"port":8101,"repository_url":"https://github.com/example/manual"})
         self.assertEqual(edited["repository_url"],"https://github.com/example/manual")
+        updated=self.call(f"p/{p['id']}/edit",{**edited,"telegram_url":"@AylaTestBot"})
+        self.assertEqual(updated["telegram_url"],"https://t.me/AylaTestBot")
+        self.call(f"p/{p['id']}/edit",{**updated,"telegram_url":"123456789:ExampleToken"},status=400)
+        self.assertEqual(self.call(f"p/{p['id']}/detail")["effective_port"],8101)
+        self.assertEqual(self.call("ports?path="+urllib.parse.quote(str(self.p)))["detected_ports"],[])
         self.assertIn("folders",self.call("catalog"))
         self.call("catalog/service",{"unit":"ayla-hub-2027.service","op":"delete","confirm":"ayla-hub-2027.service"},status=400)
         self.assertEqual(self.call("dashboard")["projects"][0]["name"],"Sample")
@@ -123,5 +135,6 @@ class Integration(unittest.TestCase):
         self.assertTrue((self.root/"new").is_dir())
         self.call("logout",{})
         self.call("dashboard",status=401)
+        self.call("ports",status=401)
 
 if __name__=="__main__":unittest.main(verbosity=2)
