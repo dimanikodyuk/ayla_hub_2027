@@ -85,7 +85,7 @@
 .office-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(240px,285px);align-items:start;gap:12px}
 .office-map-card,.office-panel{border:1px solid var(--line);border-radius:13px;background:var(--panel);min-width:0;overflow:hidden}
 .office-map-scroll{background:#0b121c;overflow-x:auto;max-width:100%;overscroll-behavior-x:contain;scrollbar-color:#436273 #132431}
-.office-map-scroll canvas{display:block;width:100%;height:auto;image-rendering:pixelated;cursor:pointer;max-width:none}
+.office-map-scroll canvas{display:block;width:100%;height:auto;image-rendering:auto;cursor:pointer;max-width:none}
 .office-map-footer{padding:11px 13px;color:var(--muted);font-size:11px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .office-panel{padding:14px}.office-panel>h3{margin-bottom:12px;font-size:15px}
 #officeRoster{display:grid;gap:6px;max-height:340px;overflow:auto;scrollbar-color:var(--line) transparent}
@@ -106,3 +106,17 @@
 @media(max-width:800px){.mobile-nav{grid-template-columns:repeat(5,minmax(0,1fr))}.office-top{flex-wrap:wrap;align-items:flex-start}.office-controls{flex-wrap:wrap}.office-counts{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.office-counts>div{padding:10px}.office-map-scroll canvas{min-width:570px}.office-panel{display:block}.office-panel>h3{margin-bottom:10px}#officeRoster{max-height:230px}.office-worker{min-height:48px}#officeDetail:not(:empty){margin-top:15px;padding:13px 0 0;border:0;border-top:1px solid var(--line)}.office-detail-actions>*{min-height:44px}.office-detail-actions .button-link,.office-detail-actions .github-link,.office-detail-actions .telegram-link{display:flex}.office-legend{gap:9px}.office-title h2{font-size:19px}}
 
 .office-live-dot.offline{background:var(--office-error);box-shadow:none}
+
+/* v1.4: dedicated service control; never a project/worker. */
+.hub-control{margin-bottom:14px;border-color:var(--line);padding:19px}
+.hub-control-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.hub-control-head h3{font-size:17px}.hub-control-head p{margin-top:5px;font-size:12px}
+.hub-control-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:17px 0}
+.hub-control-kpis>div{background:var(--bg);border:1px solid var(--line);padding:12px;border-radius:9px}
+.hub-control-kpis small{display:block;margin-bottom:6px}.hub-control-kpis strong{font-size:17px;overflow-wrap:anywhere}
+.hub-control>p{font-size:13px;line-height:1.6}.hub-control .actions{margin:12px 0 0}
+.hub-restart-progress{display:grid;justify-items:center;text-align:center;gap:14px;padding:16px 10px 23px}
+.restart-spinner{width:40px;height:40px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:hub-spin 1s linear infinite}
+@keyframes hub-spin{to{transform:rotate(360deg)}}.login-card .login-notice{padding:10px;border-radius:8px;background:var(--accent2);color:var(--accent);font-size:13px}
+@media(max-width:650px){.hub-control{padding:13px}.hub-control-head{align-items:flex-start;flex-wrap:wrap}.hub-control-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.hub-control .actions>*{flex:1}.hub-control-kpis strong{font-size:15px}}
+@media(prefers-reduced-motion:reduce){.restart-spinner{animation:none}}

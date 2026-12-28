@@ -52,6 +52,10 @@ HUB_SERVICES = {"ayla-hub.service", "ayla-hub-2027.service"}
 UNIT_CACHE = {}
 UNIT_CACHE_TIME = 0
 START = time.time()
+INSTANCE_ID = secrets.token_hex(12)  # public process identity, never an auth token
+SELF_UNIT = "ayla-hub-2027.service"
+SELF_RESTART_CMD = ("/usr/bin/systemctl", "--no-block", "restart", SELF_UNIT)
+SELF_RESTART_STATE = {"state":"idle","message":""}
 
 class HubError(Exception):
     def __init__(self, message, status=400):
@@ -1090,8 +1094,95 @@ def create_project(data):
     data={**data,"path":str(target),"service":""}
     return save_project(data)
 
+def self_unit_matches(info):
+    """Refuse Windows, development instances, another unit, root, and unsafe paths."""
+    if IS_WINDOWS:
+        return False
+    try:
+        if os.getuid() == 0 or info.get("Id") != SELF_UNIT:
+            return False
+        if info.get("User") != pwd.getpwuid(os.getuid()).pw_name:
+            return False
+        if info.get("ActiveState") != "active" or int(info.get("MainPID",0)) != os.getpid():
+            return False
+        if Path(info.get("WorkingDirectory","")).resolve(strict=True) != BASE:
+            return False
+        fragment=Path(info.get("FragmentPath",""))
+        if fragment != Path("/etc/systemd/system") / SELF_UNIT:
+            return False
+        st=fragment.stat()
+        return fragment.is_file() and st.st_uid == 0 and not os.access(fragment,os.W_OK)
+    except (OSError,ValueError,TypeError,KeyError):
+        return False
+
+def self_restart_permission():
+    # sudo -l checks the fixed command without executing it. An actual -n
+    # invocation may still fail (e.g. changed policy or password required).
+    return run(["/usr/bin/sudo","-n","-l",*SELF_RESTART_CMD],timeout=4)["code"]==0
+
+def self_restart_snapshot():
+    with LOCK:
+        return dict(SELF_RESTART_STATE)
+
+def self_restart_set(state, message=""):
+    with LOCK:
+        SELF_RESTART_STATE.update(state=state,message=message)
+
+def self_hub_status():
+    info=service_info(SELF_UNIT)
+    matches=self_unit_matches(info)
+    allowed=self_restart_permission() if matches else False
+    telemetry=enrich_service(SELF_UNIT,info) if matches else {}
+    restart=self_restart_snapshot()
+    return {"unit":SELF_UNIT,"instance_id":INSTANCE_ID,
+            "managed_here":matches,"permission":allowed,
+            "state":telemetry.get("ActiveState","unknown"),"autostart":telemetry.get("UnitFileState","unknown"),
+            "pid":os.getpid(),"uptime":max(0,int(time.time()-START)),
+            "ram":telemetry.get("MemoryCurrent"),"memory_source":telemetry.get("MemorySource"),
+            "restart":restart}
+
+def self_restart_reserve(data):
+    if data!={"confirm":SELF_UNIT}:
+        raise HubError("Потрібне підтвердження саме "+SELF_UNIT)
+    if not self_unit_matches(service_info(SELF_UNIT)):
+        raise HubError("Цей процес не є активним systemd-сервісом "+SELF_UNIT,409)
+    if not self_restart_permission():
+        raise HubError("Немає дозволу. Виконай bash allow_hub_restart.sh на Raspberry Pi.",403)
+    with LOCK:
+        if SELF_RESTART_STATE["state"]=="queued":
+            raise HubError("Перезапуск вже заплановано",409)
+        if BUSY:
+            raise HubError("Дочекайся завершення поточних операцій Hub",409)
+        SELF_RESTART_STATE.update(state="queued",message="Запит прийнято")
+    try:
+        event("hub","Заплановано перезапуск "+SELF_UNIT)
+    except Exception:
+        self_restart_set("failed","Не вдалося записати запит у журнал; перезапуск скасовано")
+        raise
+
+def self_restart_worker():
+    # Give the HTTP response time to reach the client, then enqueue a
+    # systemd job. The unit can terminate us before subprocess.wait returns.
+    time.sleep(1)
+    try:
+        if not self_unit_matches(service_info(SELF_UNIT)):
+            raise HubError("Конфігурація Hub змінилася; перезапуск скасовано")
+        result=run(["/usr/bin/sudo","-n",*SELF_RESTART_CMD],timeout=8)
+        if result["code"]!=0:
+            raise HubError("systemctl не виконав перезапуск. Перевір дозвіл через bash allow_hub_restart.sh.")
+        # We should be killed by systemd. If the job was accepted but the
+        # old instance survives, allow a retry after a bounded wait.
+        time.sleep(35)
+        raise HubError("Не вдалося підтвердити перезапуск. Перевір systemd через SSH.")
+    except Exception as exc:
+        message=str(exc) if isinstance(exc,HubError) else "Помилка виконання перезапуску Hub"
+        self_restart_set("failed",message)
+        try: event("hub",message,None,False)
+        except Exception: pass
+
 def guarded(pid, operation):
     with LOCK:
+        if SELF_RESTART_STATE["state"]=="queued": raise HubError("Hub готується до перезапуску",409)
         if pid in BUSY: raise HubError("Ще виконується інша операція цього проєкту",409)
         BUSY.add(pid)
     try: return operation()
@@ -1102,7 +1193,7 @@ def auth_hash(password,salt):
     return hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(salt),350_000).hex()
 
 class Handler(BaseHTTPRequestHandler):
-    server_version="AylaHub2027/1.3"
+    server_version="AylaHub2027/1.4"
     def log_message(self,fmt,*args):
         # Never log request bodies or passwords.
         print("%s %s"%(self.client_address[0],fmt%args),flush=True)
@@ -1159,7 +1250,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.headers.get("Content-Type","").startswith("application/json"):
                     raise HubError("Очікується application/json",415)
             if path=="/api/session" and method=="GET":
-                s=self.session(); self.json({"authenticated":bool(s),"csrf":s["csrf"] if s else ""}); return
+                s=self.session(); payload={"authenticated":bool(s),"csrf":s["csrf"] if s else "","instance_id":INSTANCE_ID}
+                if s: payload["hub_restart"]=self_restart_snapshot()
+                self.json(payload); return
             if path=="/api/login" and method=="POST":
                 data=self.data(); ip=self.client_address[0]
                 with LOCK:
@@ -1185,6 +1278,22 @@ class Handler(BaseHTTPRequestHandler):
             if method=="POST" and not hmac.compare_digest(self.headers.get("X-CSRF-Token",""),s["csrf"]):
                 raise HubError("Невірний CSRF-токен",403)
             data=self.data() if method=="POST" else q
+            if method=="POST" and path!="/api/logout":
+                if self_restart_snapshot()["state"]=="queued":
+                    raise HubError("Hub готується до перезапуску",409)
+            if path=="/api/hub/restart" and method=="POST":
+                self_restart_reserve(data)
+                try:
+                    self.json({"accepted":True,"instance_id":INSTANCE_ID},202)
+                    self.wfile.flush()
+                except Exception:
+                    self_restart_set("failed","Не вдалося підтвердити запит; перезапуск скасовано")
+                    return
+                try:
+                    threading.Thread(target=self_restart_worker,daemon=True,name="hub-restart").start()
+                except Exception:
+                    self_restart_set("failed","Не вдалося запланувати перезапуск")
+                return
             if path=="/api/logout" and method=="POST":
                 with LOCK:
                     for k,v in list(SESSIONS.items()):
@@ -1197,11 +1306,12 @@ class Handler(BaseHTTPRequestHandler):
             elif path=="/api/catalog/service" and method=="POST": out=guarded("catalog",lambda:catalog_service(data))
             elif path=="/api/catalog/trash" and method=="POST": out=guarded("catalog",lambda:trash_folder(data))
             elif path=="/api/catalog/restore" and method=="POST": out=guarded("catalog",lambda:restore_folder(data))
-            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.3","since":START}
+            elif path=="/api/hub/status" and method=="GET": out=self_hub_status()
+            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.4","since":START}
             elif path=="/api/projects" and method=="POST": out=save_project(data)
             elif path=="/api/projects/create" and method=="POST": out=guarded("create",lambda:create_project(data))
             elif path=="/api/export" and method=="GET":
-                out={"version":"1.3","exported_at":stamp(),"projects":projects()}
+                out={"version":"1.4","exported_at":stamp(),"projects":projects()}
             elif path=="/api/events" and method=="GET":
                 with connect() as c: out=[dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 200")]
             elif path.startswith("/api/p/"):

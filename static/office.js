@@ -70,12 +70,20 @@ function move(actor,seconds){
 function nightAt(date=new Date()){
   try{const h=Number(new Intl.DateTimeFormat("en-GB",{timeZone:"Europe/Kyiv",hour:"2-digit",hourCycle:"h23"}).format(date));return h<7||h>=19}catch{return date.getHours()<7||date.getHours()>=19}
 }
+// Keep the logical pixel-art map unchanged, while rendering text and subpixel
+// details into a DPR-aware backing store. Limit memory on phones/large floors.
+function resolutionScale(cssWidth,dpr,height){
+  cssWidth=Number(cssWidth)||W;dpr=Math.max(1,Number(dpr)||1);
+  const max=Math.max(1,Math.min(4,Math.floor(Math.sqrt(4200000/(W*height)))));
+  return Math.max(1,Math.min(max,Math.ceil(cssWidth*dpr/W)));
+}
 function painter(ctx){
-  function rect(x,y,w,h,c){ctx.fillStyle=c;ctx.fillRect(Math.round(x),Math.round(y),Math.round(w),Math.round(h))}
+  function rect(x,y,w,h,c){ctx.fillStyle=c;const x1=Math.round(x*2)/2,y1=Math.round(y*2)/2,x2=Math.round((x+w)*2)/2,y2=Math.round((y+h)*2)/2;ctx.fillRect(x1,y1,x2-x1,y2-y1)}
   function line(x1,y1,x2,y2,c){ctx.strokeStyle=c;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(Math.round(x1)+.5,Math.round(y1)+.5);ctx.lineTo(Math.round(x2)+.5,Math.round(y2)+.5);ctx.stroke()}
   function txt(t,x,y,size=8,c="#dbe5ea",align="left",bold=false){ctx.font=(bold?"bold ":"")+size+"px system-ui, sans-serif";ctx.textAlign=align;ctx.textBaseline="middle";ctx.fillStyle=c;ctx.fillText(String(t),Math.round(x),Math.round(y))}
-  function trim(t,width,size=8){ctx.font=size+"px system-ui, sans-serif";t=String(t||"");if(ctx.measureText(t).width<=width)return t;const chars=Array.from(t);while(chars.length&&ctx.measureText(chars.join("")+"…").width>width)chars.pop();return chars.join("")+"…"}
-  return {rect,line,txt,trim};
+  function trim(t,width,size=8){ctx.font="bold "+size+"px system-ui, sans-serif";t=String(t||"");if(ctx.measureText(t).width<=width)return t;const chars=Array.from(t);while(chars.length&&ctx.measureText(chars.join("")+"…").width>width)chars.pop();return chars.join("")+"…"}
+  function fit(t,x,y,width,size=8,c="#e2ecec"){t=String(t||"");let f=size;while(f>6.4){ctx.font="bold "+f+"px system-ui, sans-serif";if(ctx.measureText(t).width<=width)break;f-=.2}txt(trim(t,width,f),x,y,f,c,"left",true)}
+  return {rect,line,txt,trim,fit};
 }
 function drawScene(ctx,L,night){
   const {rect:r,line:l,txt:t}=painter(ctx),H=L.H;
@@ -121,7 +129,13 @@ function drawScene(ctx,L,night){
   r(433,198,74,1,"#7b9091");r(456,200,16,6,"#cbad7d");r(469,199,6,4,"#dacfc3");r(474,200,2,2,"#b29a7d");
   // Plant pots, quiet floor spaces and server racks.
   function plant(x,y){r(x-7,y-2,14,14,"#52656a");r(x-5,y+3,10,8,"#b18764");r(x-2,y-13,4,18,"#497d66");r(x-9,y-8,8,5,"#77aa79");r(x+2,y-12,8,6,"#619b76");r(x-6,y-16,9,6,"#83b689");r(x-1,y-20,4,8,"#659e77")}
-  plant(521,142);plant(29,H-40);plant(348,H-40);
+  plant(521,142);plant(29,H-40);
+  // Ayla's own little corner next to the entrance.
+  r(329,H-57,38,31,"#1b2e38");r(330,H-56,36,28,"#987b6b");
+  r(332,H-54,32,24,"#b69b88");r(334,H-52,28,20,"#785f5c");
+  r(336,H-50,24,16,"#a78379");r(334,H-32,28,2,"#d0ad95");
+  r(369,H-35,8,5,"#273a43");r(370,H-35,6,3,"#6faeb8");
+  r(332,H-61,31,5,"#20363f");t("АЙЛА",347,H-58.5,5.5,"#e4dcd2","center",true);
   const sy=H-87;
   r(402,sy-13,135,70,"#24333f");r(402,sy-13,135,2,"#617485");t("СЕРВЕРНА",412,sy-5,8,"#c0cfdc","left",true);
   for(let i=0;i<3;i++){
@@ -134,26 +148,30 @@ function drawScene(ctx,L,night){
   r(17,H-21,345,4,"#142738");r(399,H-21,140,4,"#142738");r(17,17,3,H-34,"#718297");r(539,17,3,H-34,"#172838");
 }
 function desk(ctx,d,p,mode,selected,now){
-  const {rect:r,txt:t,line:l,trim}=painter(ctx),x=d.x,y=d.y,c=colors[mode]||colors.unknown;
+  const {rect:r,txt:t,line:l,fit}=painter(ctx),x=d.x,y=d.y,c=colors[mode]||colors.unknown;
   if(selected){r(x-4,y-7,103,66,"#77d9bb");r(x-3,y-6,101,64,"#355460")}
   // Chair shadow and desk legs / wooden edge.
   r(x+31,y+28,24,20,"#1f343e");r(x+34,y+28,18,18,"#506c75");r(x+36,y+42,14,7,"#64808a");r(x+36,y+47,2,3,"#202d38");r(x+48,y+47,2,3,"#202d38");
   r(x+1,y+2,92,27,"#182b36");r(x+4,y+5,5,32,"#5c4940");r(x+83,y+5,5,32,"#5c4940");r(x,y,94,26,"#af815c");r(x,y,94,3,"#d1aa79");r(x,y+24,94,4,"#745746");
+  // Fine wood grain, bevels and slim legs retain the pixel-art shape.
+  r(x+1,y+3,92,.5,"#e2bc8b");r(x+2,y+23.5,90,.5,"#d09c6d");
+  for(let i=0;i<9;i++){const yy=y+5+(i*7)%18,xx=x+3+(i*19)%74;r(xx,yy,5+(i%3)*4,.5,i%2?"#c7996e":"#967253")}
+  r(x+4,y+28,1,8,"#9b7761");r(x+86,y+28,1,8,"#392c29");
   const on=["work","busy","coffee","enter","error"].includes(mode);
   // Two monitors with differing pixel dashboards.
   const main=mode==="error"?"#6a323f":"#193f48",screen=on?main:"#1e2d38";
-  for(const k of [12,42]){r(x+k,y-10,27,18,"#15232e");r(x+k+2,y-8,23,13,screen);r(x+k+11,y+8,5,4,"#334955");r(x+k+7,y+12,13,2,"#0f2733");r(x+k+22,y+6,2,1,on?c:"#76838a")}
+  for(const k of [12,42]){r(x+k,y-10,27,18,"#15232e");r(x+k+2,y-8,23,13,screen);r(x+k+11,y+8,5,4,"#334955");r(x+k+7,y+12,13,2,"#0f2733");r(x+k+22,y+6,2,1,on?c:"#76838a");r(x+k+.5,y-9,26,.5,"#4d6671");r(x+k+1,y-8,.5,15,"#3a5661");r(x+k+3,y-7,20,.5,on?"#547a80":"#374955")}
   if(on){
     for(let j=0;j<4;j++)r(x+15,y-6+j*3,7+(hash(p.id+j)%10),1,j%3===0?"#80cba8":"#5b969d");
     const phase=Math.floor(now/250)%4;
     for(let j=0;j<6;j++)r(x+45+j*3,y+3-(2+(hash(p.id+j+phase)%8)),2,2+(hash(p.id+j+phase)%8),mode==="error"?"#e67c88":"#6ac2b1");
     r(x+15,y+3,2,1,"#d6e6d3");
   }
-  r(x+27,y+17,29,5,"#334754");for(let j=0;j<6;j++)r(x+29+j*4,y+18,2,1,"#a4b3b3");
+  r(x+27,y+17,29,5,"#334754");for(let j=0;j<11;j++){r(x+29+j*2.15,y+18,1.5,.7,"#abbdbc");r(x+29+j*2.15,y+19.5,1.5,.6,"#8fa6aa")}r(x+34,y+20.8,14,.6,"#adc3c3");
   r(x+60,y+17,6,5,"#475e67");r(x+76,y+7,7,8,"#d7d6bd");r(x+77,y+8,5,2,"#694f38");r(x+83,y+9,2,3,"#cabca7");
   // Small name tag and status dot, no untrusted HTML.
   r(x,y+55,94,13,selected?"#24495a":"#20363f");
-  r(x+4,y+59,5,5,c);t(trim(p.name,79,8),x+12,y+61.5,8,"#e2ecec","left",true);
+  r(x+4,y+59,5,5,c);fit(p.name,x+12,y+61.5,79,8.1);
 }
 function person(ctx,a,p,mode,now,selected){
   const {rect:r,txt:t}=painter(ctx),n=hash(p.service||p.id),shirt=outfits[n%outfits.length],sk=skin[(n>>>4)%skin.length],hr=hair[(n>>>9)%hair.length];
@@ -163,7 +181,7 @@ function person(ctx,a,p,mode,now,selected){
   // 16 x 25 original pixel character: shoes, trousers, shirt, arms, face and hair.
   r(x-6,y-5,5,6+step,"#263344");r(x+1,y-5,5,6+(walking?1-step:0),"#263344");
   r(x-7,y-1+step,6,2,"#14232e");r(x+1,y-1+(walking?1-step:0),7,2,"#14232e");
-  r(x-7,y-14,14,10,shirt);r(x-5,y-14,10,2,"#c4d8d7");r(x-1,y-11,2,7,"#334a55");
+  r(x-7,y-14,14,10,shirt);r(x-6.5,y-12,1,7,"#ffffff25");r(x+5,y-12,1.5,7,"#15232e38");r(x-5,y-14,10,2,"#c4d8d7");r(x-1,y-11,2,7,"#334a55");
   r(x-10,y-12,4,7,shirt);r(x+6,y-12,4,7,shirt);
   r(x-10,y-7-(working?fidget*3:0),4,3,sk);r(x+6,y-7-(working?(1-fidget)*3:0),4,3,sk);
   r(x-7,y-23,14,9,sk);r(x-5,y-25,10,2,hr);r(x-7,y-24,14,4,hr);r(x-7,y-21,3,3,hr);r(x+5,y-21,2,3,hr);
@@ -171,7 +189,7 @@ function person(ctx,a,p,mode,now,selected){
   if(n%3===0){r(x-5,y-20,5,1,"#3a5265");r(x+1,y-20,5,1,"#3a5265");r(x-1,y-19,3,1,"#3a5265")}
   // At a desk the worker faces the monitors, sits on the chair, and types.
   if(working){
-    r(x-7,y-24,14,8,hr);r(x-5,y-16,10,3,hr);r(x-6,y-23,3,2,"#ffffff22");
+    r(x-7,y-24,14,8,hr);r(x-5,y-16,10,3,hr);r(x-6,y-23,3,2,"#ffffff22");r(x-3,y-22,1,5,"#ffffff18");r(x+2,y-23,1,5,"#ffffff18");
     r(x-8,y-12,4,7,shirt);r(x+4,y-12,4,7,shirt);
     r(x-10,y-15-fidget*2,4,4,sk);r(x+6,y-15-(1-fidget)*2,4,4,sk);
     r(x-8,y-4,16,4,"#71868c");r(x-7,y-5,14,2,"#90a3a6");
@@ -181,18 +199,55 @@ function person(ctx,a,p,mode,now,selected){
   else if(mode==="busy"){r(x-3,y-32,7,8,"#4f5143");t("↑",x,y-28,8,"#ffcc76","center",true)}
   else if(mode==="idle"&&!walking){t("z",x+8,y-28,8,"#b0bfc9","center",true)}
 }
+function dogPosition(L,now,animate=true){
+  const length=L.H-132,walk=length/22,side=40/25,rest=4,cycle=walk*2+side*2+rest;
+  let t=animate?(now/1000)%cycle:2.0,x=388,y=87,dir=1,mode="walk";
+  if(t<walk)y+=t*22;
+  else if((t-=walk)<side){x-=t*25;y+=length;dir=-1}
+  else if((t-=side)<rest){x=348;y+=length;mode="rest";dir=1}
+  else if((t-=rest)<side){x=348+t*25;y+=length;dir=1}
+  else{t-=side;y+=Math.max(0,length-t*22);dir=-1}
+  return {x,y,direction:dir,mode,step:animate?Math.floor(now/120)%4:0};
+}
 function dog(ctx,L,now,animate){
-  // Ayla: small white-and-tan Jack Russell, wandering only the aisle.
-  const {rect:r}=painter(ctx),travel=animate?(now/1000*22)%((L.H-125)*2):40;
-  const y=82+Math.min(travel,(L.H-125)*2-travel),x=387,foot=animate?Math.floor(now/140)%2:0;
-  r(x-7,y+4,15,2,"#1b303c");r(x-6,y-3,12,7,"#ede6d6");r(x-3,y-4,5,4,"#ba8152");r(x-7,y+3,3,4+foot,"#e9e4d5");r(x+3,y+3,3,4+(1-foot),"#e9e4d5");
-  r(x+4,y-7,8,7,"#e8d9bb");r(x+5,y-8,3,5,"#b67f51");r(x+9,y-7,3,3,"#a16b49");r(x+9,y-3,1,1,"#252e36");r(x+12,y-2,2,2,"#25323d");
-  r(x-9,y-6+foot*2,4,2,"#e9e4d5");r(x+3,y-1,2,4,"#60c79d");
+  // Ayla: an original white-and-russet Jack Russell, with floppy ears and
+  // alert eyes. A small side-facing trot with alternating paws and wagging tail.
+  const {rect:r,txt:t}=painter(ctx),pos=dogPosition(L,now,animate);
+  const {direction:dir,step}=pos,x=Math.round(pos.x),y=Math.round(pos.y)-(pos.mode==="walk"&&(step===1||step===3)?.5:0);
+  function px(a,b,w,h,c){r(x+(dir===1?a:-a-w),y+b,w,h,c)}
+  const white="#f6f2e7",shade="#d4c9b8",tan="#c48b54",dark="#33414a",brown="#94623c";
+  if(pos.mode==="rest"){
+    // A curled-up puppy in her bed: little breathing motion and sleepy eyes.
+    r(x-13,y+5,26,3,"#493f3c");r(x-12,y-3,23,9,shade);r(x-11,y-4,21,8,white);
+    r(x-9,y-3,6,5,tan);r(x-12,y+1,4,5,white);r(x-7,y+3,15,3,white);
+    r(x+2,y-6,13,10,tan);r(x+6,y-6,6,9,white);r(x+1,y-6,4,5,brown);r(x+12,y-6,4,5,brown);
+    r(x+6,y-1,10,4,white);r(x+12,y-1,3,2,dark);r(x+5,y-3,4,.8,dark);
+    r(x+1,y+2,3,2,"#59c7ad");t("z",x+13,y-7-step*.5,5.5,"#e0e4df","center",true);return;
+  }
+  // Shadow and far-side paws.
+  px(-14,8,28,2.5,"#172831");px(-10,2,4,5+(step%2),shade);px(4,2,3.5,6-(step%2),shade);
+  // Short upright tail, body silhouette and characteristic white coat.
+  px(-15,-9-(step%2),3,9,dark);px(-14.5,-10-(step%2),2,7,white);px(-13,-6,3.5,3.5,tan);
+  px(-12,-6,22,11,dark);px(-11,-7,19,11,white);px(-10,-7,16,2,"#ffffff");
+  px(-9,-4,5,5,tan);px(-7,-5,4,3,brown);px(-11,2,16,2,shade);px(5,-4,4,7,white);
+  // Near-side legs, tan toes/white socks.
+  const lift=step===1||step===2?1.5:0;
+  px(-10,3,4,6-lift,white);px(-10,8-lift,4.5,1.5,shade);
+  px(3,3,4,5+lift,white);px(3,7+lift,5,1.5,shade);
+  // Head, tan eye patch, dropped triangular ears, white muzzle and nose.
+  px(6,-11,10,10,dark);px(7,-13,9,12,tan);px(9,-14,7,6,tan);px(11,-12,4,8,white);
+  px(6,-13,4,6,brown);px(5,-11,4,5,brown);px(6,-7,2.5,2.5,"#805333");
+  px(14,-12,4,7,brown);px(15,-11,2,4,tan);
+  px(13,-7,7,5,white);px(17,-7,3,3,"#242c34");px(15,-3,4,1,"#bcae9c");
+  px(12,-10,2,2,"#252d34");px(12.5,-10,1,1,"#ffffff");
+  px(15,-2,1.5,.5,"#80594f");px(6,-5,2,5,"#59c7ad");px(7,-1,2,2,"#f2c87c");
+  // Name tag is rendered as real HD text, not a scaled bitmap.
+  r(x-12,y-24,24,8,"#1c303b");t("Айла",x,y-20,6.7,"#e3f0ec","center",true);
 }
 function formatMetric(v,suffix=""){return finite(v)?v.toFixed(1)+suffix:"—"}
 function drawFrame(ctx,L,projects,actors,metrics,now,opts={}){
   const {rect:r,txt:t}=painter(ctx);
-  if(opts.backdrop)ctx.drawImage(opts.backdrop,0,0);else drawScene(ctx,L,opts.night??nightAt());
+  if(opts.backdrop)ctx.drawImage(opts.backdrop,0,0,W,L.H);else drawScene(ctx,L,opts.night??nightAt());
   for(let i=0;i<projects.length;i++){
     const p=projects[i],a=actors.get(p.id),m=a.mode;
     desk(ctx,L.desks[i],p,m,opts.selected===p.id,now);
@@ -237,14 +292,20 @@ function makeOffice(host,data,actions){
   const q=s=>host.querySelector(s),canvas=q("#officeCanvas"),ctx=canvas.getContext("2d");
   if(!ctx){q("#officeLive").textContent="Canvas не підтримується цим браузером";return {update(){},destroy(){}}}
   const backing=document.createElement("canvas"),backCtx=backing.getContext("2d");
-  let current=data,projects=[],visible=[],selected=null,index=0,L=layout(0),actors=new Map(),allHistory=new Map(),coffeeTimes=new Map(),seenEvents=new Set(),first=true,connected=true,paused=global.matchMedia?.("(prefers-reduced-motion: reduce)").matches||false,raf=0,lastFrame=0,dead=false,night=nightAt(),lastNightCheck=-Infinity,listKey="",newIds=new Set();
-  function recache(){canvas.width=W;canvas.height=L.H;backing.width=W;backing.height=L.H;drawScene(backCtx,L,night);ctx.imageSmoothingEnabled=false}
+  let current=data,projects=[],visible=[],selected=null,index=0,L=layout(0),actors=new Map(),allHistory=new Map(),coffeeTimes=new Map(),seenEvents=new Set(),first=true,connected=true,paused=global.matchMedia?.("(prefers-reduced-motion: reduce)").matches||false,raf=0,lastFrame=0,dead=false,night=nightAt(),lastNightCheck=-Infinity,listKey="",newIds=new Set(),scale=1;
+  function recache(){
+    const width=canvas.getBoundingClientRect().width||W;
+    scale=resolutionScale(width,global.devicePixelRatio||1,L.H);
+    canvas.width=W*scale;canvas.height=L.H*scale;backing.width=W*scale;backing.height=L.H*scale;
+    ctx.setTransform(scale,0,0,scale,0,0);backCtx.setTransform(scale,0,0,scale,0,0);
+    drawScene(backCtx,L,night);ctx.imageSmoothingEnabled=false;
+  }
   function rebuild(now){
     projects=[...(current.projects||[])].sort((a,b)=>Number(a.id)-Number(b.id));index=Math.max(0,Math.min(index,Math.ceil(projects.length/PAGE_SIZE)-1));
     visible=projects.slice(index*PAGE_SIZE,(index+1)*PAGE_SIZE);
     if(!visible.some(p=>p.id===selected))selected=visible[0]?.id??null;
     const keys=visible.map(p=>p.id).join(",");
-    if(keys!==listKey||canvas.height!==layout(visible.length).H){
+    if(keys!==listKey||L.H!==layout(visible.length).H){
       listKey=keys;L=layout(visible.length);actors=new Map(visible.map((p,i)=>{
         const a=initialActor(p,L.desks[i],L,now);
         a.coffeeUntil=coffeeTimes.get(p.id)||0;
@@ -327,7 +388,15 @@ function makeOffice(host,data,actions){
   function start(){if(!raf&&!paused&&connected&&!document.hidden&&!dead){lastFrame=0;raf=global.requestAnimationFrame(loop)}}
   function stop(){if(raf)global.cancelAnimationFrame(raf);raf=0;lastFrame=0}
   function visibility(){if(document.hidden)stop();else{paint(performance.now(),0);start()}}
-  function destroy(){dead=true;stop();document.removeEventListener("visibilitychange",visibility)}
+  function resize(){
+    if(dead||!canvas.isConnected)return;
+    const want=resolutionScale(canvas.getBoundingClientRect().width,global.devicePixelRatio||1,L.H);
+    if(want!==scale){recache();paint(performance.now(),0)}
+  }
+  const observer=typeof global.ResizeObserver==="function"?new global.ResizeObserver(resize):null;
+  observer?.observe(canvas);
+  global.addEventListener?.("resize",resize);
+  function destroy(){dead=true;stop();observer?.disconnect();global.removeEventListener?.("resize",resize);document.removeEventListener("visibilitychange",visibility)}
   q("#officePause").onclick=()=>{paused=!paused;if(paused)stop();sync(current,connected)};
   function turn(delta){index+=delta;selected=null;listKey="!";rebuild(performance.now());renderPanel();paint(performance.now(),0)}
   q("#officePrev").onclick=()=>turn(-1);q("#officeNext").onclick=()=>turn(1);
@@ -338,6 +407,6 @@ function makeOffice(host,data,actions){
   recache();sync(data,true);
   return {update(data,ok=true){if(!ok)stop();sync(data,ok)},destroy,hasCanvas(){return canvas.isConnected&&!dead}};
 }
-const exported={mount:makeOffice,layout,seat,target,route,move,modeFor,actual,actualLabel,restartObserved,nightAt,initialActor,syncActor,drawScene,drawFrame,identify,W,PAGE_SIZE};
+const exported={mount:makeOffice,layout,seat,target,route,move,modeFor,actual,actualLabel,restartObserved,nightAt,initialActor,syncActor,drawScene,drawFrame,identify,resolutionScale,dogPosition,W,PAGE_SIZE};
 if(typeof module!=="undefined"&&module.exports)module.exports=exported;else global.AylaOffice=exported;
 })(typeof window!=="undefined"?window:globalThis);

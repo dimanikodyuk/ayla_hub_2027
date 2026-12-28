@@ -54,8 +54,22 @@ test("day/night Kyiv time",()=>{
   assert.equal(of.nightAt(new Date("2026-12-28T12:00:00Z")),false);
   assert.equal(of.nightAt(new Date("2026-12-28T22:00:00Z")),true);
 });
+test("HD resolution and memory bounds",()=>{
+  assert.equal(of.resolutionScale(1200,1,342),3);
+  assert.equal(of.resolutionScale(600,3,342),4);
+  assert.equal(of.resolutionScale(1600,3,542),3);
+  assert.equal(of.resolutionScale(0,1,342),1);
+  const L=of.layout(6),scale=of.resolutionScale(1280,2,L.H);
+  assert.ok(of.W*L.H*scale*scale<=4200000);
+});
+test("Ayla patrol and bed animation",()=>{
+  const L=of.layout(6),walk=(L.H-132)/22,side=40/25;
+  let reachedBed=false;
+  for(let t=0;t<40000;t+=100){const pos=of.dogPosition(L,t,true);assert.ok(pos.x>=348&&pos.x<=388);assert.ok(pos.y>=87&&pos.y<=L.H-45);if(pos.mode==="rest")reachedBed=true}
+  assert.ok(reachedBed);assert.equal(of.dogPosition(L,(walk+side+1)*1000,true).mode,"rest");
+});
 test("mount lifecycle, roster, pagination and offline controls",()=>{
-  const noop=()=>{},ctx={fillRect:noop,beginPath:noop,moveTo:noop,lineTo:noop,stroke:noop,fillText:noop,drawImage:noop,measureText:t=>({width:String(t).length*5})};
+  const noop=()=>{},ctx={setTransform:noop,fillRect:noop,beginPath:noop,moveTo:noop,lineTo:noop,stroke:noop,fillText:noop,drawImage:noop,measureText:t=>({width:String(t).length*5})};
   const nodes=new Map(),listeners=new Map(),queue=new Map();let next=0;
   function node(){return {innerHTML:"",textContent:"",isConnected:true,disabled:false,onclick:null,classList:{toggle:noop},setAttribute:noop,addEventListener:noop,getContext:()=>ctx,getBoundingClientRect:()=>({left:0,top:0,width:560,height:342})}}
   const host=node();host.querySelector=s=>{if(!nodes.has(s))nodes.set(s,node());return nodes.get(s)};
