@@ -1,0 +1,343 @@
+/* Ayla Living Office — original pixel-art visualization. All animation runs locally. */
+(function(global){
+"use strict";
+const W=560, PAGE_SIZE=12, STEP=100, FIRST_Y=99;
+const colors={work:"#75edb8",busy:"#ffca74",coffee:"#c7a1ff",enter:"#6bbcff",idle:"#95a5b9",error:"#ff8793",unknown:"#e4bb7d",unbound:"#a1aec0",leaving:"#95a5b9"};
+const modes={work:"За роботою",busy:"Інтенсивно працює",coffee:"Кава · рестарт",enter:"Заходить в офіс",idle:"Відпочиває",error:"Потрібна увага",unknown:"Стан невідомий",unbound:"Без сервісу",leaving:"Йде відпочивати"};
+const outfits=["#52bfa6","#659ee9","#e3a75f","#ad90e8","#e67885","#63b5d1","#a5c66c","#d995c0"];
+const skin=["#edc6a2","#cb946d","#e3b495","#b67558","#f2d1b5"];
+const hair=["#49362e","#272d3a","#8b5b3d","#c68a4e","#695777"];
+const hash=v=>{let n=2166136261;for(const c of String(v))n=Math.imul(n^c.charCodeAt(0),16777619);return n>>>0};
+const finite=v=>typeof v==="number"&&Number.isFinite(v);
+const percent=v=>finite(v)?v.toFixed(1)+"%":"—";
+const actual=p=>!p.service?"unbound":p.status?.ActiveState==="active"?"active":p.status?.ActiveState==="failed"?"failed":p.status?.ActiveState==="inactive"?"inactive":p.status?.ActiveState==="activating"?"activating":p.status?.ActiveState==="deactivating"?"deactivating":"unknown";
+const actualLabel=p=>({unbound:"Без сервісу",active:"Активний",failed:"Помилка",inactive:"Зупинений",activating:"Запускається",deactivating:"Зупиняється",unknown:"Невідомо"})[actual(p)];
+const modeFor=(p,now=0,coffeeUntil=0)=>{
+  switch(actual(p)){
+    case "active":return now<coffeeUntil?"coffee":finite(p.status?.CPUPercent)&&p.status.CPUPercent>=65?"busy":"work";
+    case "activating":return p.status?.SubState==="auto-restart"||now<coffeeUntil?"coffee":"enter";
+    case "failed":return "error";
+    case "deactivating":return "leaving";
+    case "inactive":return "idle";
+    default:return actual(p);
+  }
+};
+function restartObserved(old,p){
+  if(!old||!p.service||old.service!==p.service||actual(p)!=="active")return false;
+  const a=old.status||{},b=p.status||{};
+  const pidA=Number(a.MainPID),pidB=Number(b.MainPID);
+  return (actual(old)==="active"&&pidA>0&&pidB>0&&pidA!==pidB)||
+    (a.NRestarts!=null&&b.NRestarts!=null&&Number.isFinite(Number(a.NRestarts))&&Number(b.NRestarts)>Number(a.NRestarts));
+}
+function layout(count){
+  const rows=Math.max(2,Math.ceil(count/3)),H=FIRST_Y+rows*STEP+43;
+  const desks=Array.from({length:count},(_,i)=>({i,x:37+(i%3)*116,y:FIRST_Y+Math.floor(i/3)*STEP}));
+  return {H,rows,desks};
+}
+function seat(d){return {x:d.x+43,y:d.y+42}}
+function target(d,mode,L){
+  if(["work","busy","error","unknown"].includes(mode))return seat(d);
+  if(mode==="coffee")return {x:428+(d.i%4)*29,y:131+Math.floor(d.i/4)*12};
+  if(mode==="enter")return {x:390,y:L.H-35};
+  return {x:426+(d.i%4)*30,y:215+Math.floor(d.i/4)*14};
+}
+function route(from,d,mode,L){
+  const dest=target(d,mode,L),s=seat(d);
+  if(Math.abs(from.x-dest.x)+Math.abs(from.y-dest.y)<2)return [];
+  const inWork=from.x<380,goingWork=dest.x<380;
+  const points=[];
+  if(inWork&&(Math.abs(from.x-s.x)>2||Math.abs(from.y-s.y)>2)&&goingWork){
+    // Aborted walking transition: return via the corridor, not across furniture.
+    points.push({x:from.x,y:Math.max(from.y,d.y+72)},{x:390,y:Math.max(from.y,d.y+72)});
+  }else if(inWork&&!goingWork){
+    points.push({x:from.x,y:d.y+72},{x:390,y:d.y+72});
+  }else if(!inWork&&Math.abs(from.x-390)>2){
+    points.push({x:390,y:from.y});
+  }
+  if(goingWork)points.push({x:390,y:d.y+72},{x:s.x,y:d.y+72});
+  else if(dest.x!==390)points.push({x:390,y:dest.y});
+  points.push(dest);
+  return points;
+}
+function move(actor,seconds){
+  let travel=Math.max(0,seconds)*80;
+  while(actor.route.length&&travel>0){
+    const p=actor.route[0],dx=p.x-actor.x,dy=p.y-actor.y,d=Math.hypot(dx,dy);
+    if(d<.01||travel>=d){actor.x=p.x;actor.y=p.y;actor.route.shift();travel-=d}
+    else{actor.x+=dx/d*travel;actor.y+=dy/d*travel;travel=0}
+  }
+}
+function nightAt(date=new Date()){
+  try{const h=Number(new Intl.DateTimeFormat("en-GB",{timeZone:"Europe/Kyiv",hour:"2-digit",hourCycle:"h23"}).format(date));return h<7||h>=19}catch{return date.getHours()<7||date.getHours()>=19}
+}
+function painter(ctx){
+  function rect(x,y,w,h,c){ctx.fillStyle=c;ctx.fillRect(Math.round(x),Math.round(y),Math.round(w),Math.round(h))}
+  function line(x1,y1,x2,y2,c){ctx.strokeStyle=c;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(Math.round(x1)+.5,Math.round(y1)+.5);ctx.lineTo(Math.round(x2)+.5,Math.round(y2)+.5);ctx.stroke()}
+  function txt(t,x,y,size=8,c="#dbe5ea",align="left",bold=false){ctx.font=(bold?"bold ":"")+size+"px system-ui, sans-serif";ctx.textAlign=align;ctx.textBaseline="middle";ctx.fillStyle=c;ctx.fillText(String(t),Math.round(x),Math.round(y))}
+  function trim(t,width,size=8){ctx.font=size+"px system-ui, sans-serif";t=String(t||"");if(ctx.measureText(t).width<=width)return t;const chars=Array.from(t);while(chars.length&&ctx.measureText(chars.join("")+"…").width>width)chars.pop();return chars.join("")+"…"}
+  return {rect,line,txt,trim};
+}
+function drawScene(ctx,L,night){
+  const {rect:r,line:l,txt:t}=painter(ctx),H=L.H;
+  // Cutaway shell, warm timber floor, contrasting lounge tiles.
+  r(0,0,W,H,"#0b121c");r(12,11,536,H-22,"#09111a");r(16,17,528,H-33,"#243648");
+  r(21,66,518,H-87,night?"#273b46":"#384b53");
+  for(let y=67;y<H-22;y+=12){r(21,y,518,1,night?"#30434d":"#40535b");for(let x=21+((y/12|0)%2)*20;x<539;x+=40)r(x,y,1,12,night?"#30434d":"#40535b")}
+  r(20,17,520,48,night?"#26364c":"#425870");r(20,61,520,6,"#63778c");r(20,67,520,3,"#1b2939");
+  // Windows and distant city silhouettes.
+  for(const x of [31,164,297]){
+    r(x,23,114,33,"#0c1724");r(x+3,26,108,27,night?"#132940":"#84b5cd");
+    if(night){
+      r(x+85,29,10,10,"#f1daa0");r(x+90,27,6,9,"#132940");
+      for(let i=0;i<7;i++)r(x+7+(i*23)%98,28+(i*7)%12,1,1,"#d7e6f1");
+    }else{r(x+77,29,12,12,"#ffe1a4");r(x+8,29,19,3,"#d7e8ed");r(x+38,34,26,3,"#d7e8ed")}
+    for(let i=0;i<8;i++){const k=5+((i*17+x)%15);r(x+4+i*13,53-k,12,k,night?"#243c50":"#577c91");if(night)r(x+7+i*13,55-k,2,2,i%2?"#edc781":"#6ab7b8")}
+    r(x+55,26,2,27,"#65768b");r(x+3,41,108,2,"#65768b");r(x-1,56,116,3,"#879cab");
+  }
+  // Office entrance sign.
+  r(424,24,106,31,"#172839");r(426,26,102,27,"#20394b");r(430,30,18,18,"#14483f");
+  t("A.",439,39,12,"#79e8b5","center",true);t("AYLA OFFICE",455,36,8,"#e5f0f5","left",true);t(night?"NIGHT SHIFT":"DAY SHIFT",455,45,6,"#80aab3");
+  // Workspace: carpet panels under each row, clear right walking corridor.
+  for(let row=0;row<L.rows;row++){
+    const y=FIRST_Y+row*STEP;
+    r(29,y-12,345,67,"#314955");r(30,y-11,343,1,"#54707a");r(30,y+53,343,1,"#203946");
+    for(let x=33;x<373;x+=12)r(x,y+50,3,1,"#415e69");
+  }
+  t("РОБОЧА ЗОНА",34,80,8,"#b5d2d6","left",true);
+  r(378,72,22,H-94,"#263844");for(let y=82;y<H-25;y+=16)r(387,y,3,6,"#405762");
+  // Lounge and server alcove.
+  r(402,73,135,176,"#43504c");for(let x=402;x<537;x+=15)l(x,73,x,249,"#506059");for(let y=73;y<249;y+=15)l(402,y,537,y,"#506059");
+  r(402,73,135,3,"#a17855");r(402,73,3,176,"#70827a");r(535,73,3,176,"#263e40");
+  t("КАВА & ВІДПОЧИНОК",411,83,8,"#e4ddc7","left",true);
+  // Coffee counter, espresso machine, cups and little refrigerator.
+  r(410,91,118,23,"#1c2d36");r(411,89,116,21,"#ae855c");r(411,89,116,3,"#d6b27c");r(414,110,110,5,"#695449");
+  r(420,91,29,15,"#2a333f");r(422,90,25,10,"#8d9a9f");r(425,92,10,8,"#192630");r(437,93,6,4,"#75edb8");r(425,103,18,3,"#4b5a60");r(429,100,5,4,"#e6d6b6");
+  for(let i=0;i<3;i++){r(458+i*9,97,6,7,"#e8decb");r(464+i*9,99,2,3,"#c4b8a7");r(459+i*9,98,4,2,"#755541")}
+  r(500,90,26,19,"#718b8e");r(502,91,22,14,"#9eb2ad");r(519,94,2,8,"#405653");
+  r(410,160,119,26,"#2d454a");r(412,157,115,24,"#52736e");
+  r(412,157,115,7,"#6f9387");r(412,172,115,8,"#45605f");r(412,159,7,22,"#76998d");r(520,159,7,22,"#76998d");
+  r(423,162,21,8,"#d5ad74");r(495,162,20,8,"#ad8ec6");r(450,173,37,2,"#63847e");
+  r(426,191,88,24,"#293e49");r(428,193,84,20,"#5c777b");
+  r(433,198,74,1,"#7b9091");r(456,200,16,6,"#cbad7d");r(469,199,6,4,"#dacfc3");r(474,200,2,2,"#b29a7d");
+  // Plant pots, quiet floor spaces and server racks.
+  function plant(x,y){r(x-7,y-2,14,14,"#52656a");r(x-5,y+3,10,8,"#b18764");r(x-2,y-13,4,18,"#497d66");r(x-9,y-8,8,5,"#77aa79");r(x+2,y-12,8,6,"#619b76");r(x-6,y-16,9,6,"#83b689");r(x-1,y-20,4,8,"#659e77")}
+  plant(521,142);plant(29,H-40);plant(348,H-40);
+  const sy=H-87;
+  r(402,sy-13,135,70,"#24333f");r(402,sy-13,135,2,"#617485");t("СЕРВЕРНА",412,sy-5,8,"#c0cfdc","left",true);
+  for(let i=0;i<3;i++){
+    const x=412+i*38;r(x,sy+3,32,49,"#131f2b");r(x+2,sy+5,28,42,"#344857");r(x+4,sy+7,24,38,"#1c2c3a");
+    for(let j=0;j<5;j++){r(x+6,sy+9+j*7,20,5,"#475d6b");r(x+8,sy+11+j*7,2,2,"#7be9b0");r(x+12,sy+11+j*7,2,2,j===3?"#e2c785":"#688ba1");r(x+18,sy+10+j*7,6,1,"#1f3947")}
+    r(x+4,sy+49,24,1,"#637b86");
+  }
+  // Exit / hallway.
+  r(365,H-26,33,5,"#101e2b");r(367,H-26,29,10,"#7c685a");r(373,H-23,17,3,"#b2a391");t("ВХІД",382,H-8,7,"#859cb0","center",true);
+  r(17,H-21,345,4,"#142738");r(399,H-21,140,4,"#142738");r(17,17,3,H-34,"#718297");r(539,17,3,H-34,"#172838");
+}
+function desk(ctx,d,p,mode,selected,now){
+  const {rect:r,txt:t,line:l,trim}=painter(ctx),x=d.x,y=d.y,c=colors[mode]||colors.unknown;
+  if(selected){r(x-4,y-7,103,66,"#77d9bb");r(x-3,y-6,101,64,"#355460")}
+  // Chair shadow and desk legs / wooden edge.
+  r(x+31,y+28,24,20,"#1f343e");r(x+34,y+28,18,18,"#506c75");r(x+36,y+42,14,7,"#64808a");r(x+36,y+47,2,3,"#202d38");r(x+48,y+47,2,3,"#202d38");
+  r(x+1,y+2,92,27,"#182b36");r(x+4,y+5,5,32,"#5c4940");r(x+83,y+5,5,32,"#5c4940");r(x,y,94,26,"#af815c");r(x,y,94,3,"#d1aa79");r(x,y+24,94,4,"#745746");
+  const on=["work","busy","coffee","enter","error"].includes(mode);
+  // Two monitors with differing pixel dashboards.
+  const main=mode==="error"?"#6a323f":"#193f48",screen=on?main:"#1e2d38";
+  for(const k of [12,42]){r(x+k,y-10,27,18,"#15232e");r(x+k+2,y-8,23,13,screen);r(x+k+11,y+8,5,4,"#334955");r(x+k+7,y+12,13,2,"#0f2733");r(x+k+22,y+6,2,1,on?c:"#76838a")}
+  if(on){
+    for(let j=0;j<4;j++)r(x+15,y-6+j*3,7+(hash(p.id+j)%10),1,j%3===0?"#80cba8":"#5b969d");
+    const phase=Math.floor(now/250)%4;
+    for(let j=0;j<6;j++)r(x+45+j*3,y+3-(2+(hash(p.id+j+phase)%8)),2,2+(hash(p.id+j+phase)%8),mode==="error"?"#e67c88":"#6ac2b1");
+    r(x+15,y+3,2,1,"#d6e6d3");
+  }
+  r(x+27,y+17,29,5,"#334754");for(let j=0;j<6;j++)r(x+29+j*4,y+18,2,1,"#a4b3b3");
+  r(x+60,y+17,6,5,"#475e67");r(x+76,y+7,7,8,"#d7d6bd");r(x+77,y+8,5,2,"#694f38");r(x+83,y+9,2,3,"#cabca7");
+  // Small name tag and status dot, no untrusted HTML.
+  r(x,y+55,94,13,selected?"#24495a":"#20363f");
+  r(x+4,y+59,5,5,c);t(trim(p.name,79,8),x+12,y+61.5,8,"#e2ecec","left",true);
+}
+function person(ctx,a,p,mode,now,selected){
+  const {rect:r,txt:t}=painter(ctx),n=hash(p.service||p.id),shirt=outfits[n%outfits.length],sk=skin[(n>>>4)%skin.length],hr=hair[(n>>>9)%hair.length];
+  const walking=!!a.route.length,step=walking?Math.floor(now/105)%2:0,working=!walking&&["work","busy"].includes(mode),fidget=working?Math.floor(now/(mode==="busy"?110:250))%2:0;
+  const x=Math.round(a.x),y=Math.round(a.y)-(walking&&step?1:0);
+  r(x-9,y+1,18,3,"#1b2e3b");if(selected){r(x-11,y+3,22,1,"#85e9cf");r(x-11,y+2,1,2,"#85e9cf");r(x+10,y+2,1,2,"#85e9cf")}
+  // 16 x 25 original pixel character: shoes, trousers, shirt, arms, face and hair.
+  r(x-6,y-5,5,6+step,"#263344");r(x+1,y-5,5,6+(walking?1-step:0),"#263344");
+  r(x-7,y-1+step,6,2,"#14232e");r(x+1,y-1+(walking?1-step:0),7,2,"#14232e");
+  r(x-7,y-14,14,10,shirt);r(x-5,y-14,10,2,"#c4d8d7");r(x-1,y-11,2,7,"#334a55");
+  r(x-10,y-12,4,7,shirt);r(x+6,y-12,4,7,shirt);
+  r(x-10,y-7-(working?fidget*3:0),4,3,sk);r(x+6,y-7-(working?(1-fidget)*3:0),4,3,sk);
+  r(x-7,y-23,14,9,sk);r(x-5,y-25,10,2,hr);r(x-7,y-24,14,4,hr);r(x-7,y-21,3,3,hr);r(x+5,y-21,2,3,hr);
+  r(x-4,y-19,2,2,"#27303a");r(x+3,y-19,2,2,"#27303a");r(x-1,y-16,3,1,"#a1665f");
+  if(n%3===0){r(x-5,y-20,5,1,"#3a5265");r(x+1,y-20,5,1,"#3a5265");r(x-1,y-19,3,1,"#3a5265")}
+  // At a desk the worker faces the monitors, sits on the chair, and types.
+  if(working){
+    r(x-7,y-24,14,8,hr);r(x-5,y-16,10,3,hr);r(x-6,y-23,3,2,"#ffffff22");
+    r(x-8,y-12,4,7,shirt);r(x+4,y-12,4,7,shirt);
+    r(x-10,y-15-fidget*2,4,4,sk);r(x+6,y-15-(1-fidget)*2,4,4,sk);
+    r(x-8,y-4,16,4,"#71868c");r(x-7,y-5,14,2,"#90a3a6");
+  }
+  if(mode==="error"){r(x-7,y-39,14,12,"#753e49");r(x-2,y-27,3,3,"#753e49");t("!",x,y-33,9,"#ffbcbc","center",true)}
+  else if(mode==="coffee"&&!walking){r(x-6,y-38,12,10,"#514758");r(x-3,y-35,6,5,"#e8d5b6");r(x+3,y-34,2,3,"#dfcdb1");if(Math.floor(now/300)%2)r(x-1,y-39,1,3,"#c5b5cc")}
+  else if(mode==="busy"){r(x-3,y-32,7,8,"#4f5143");t("↑",x,y-28,8,"#ffcc76","center",true)}
+  else if(mode==="idle"&&!walking){t("z",x+8,y-28,8,"#b0bfc9","center",true)}
+}
+function dog(ctx,L,now,animate){
+  // Ayla: small white-and-tan Jack Russell, wandering only the aisle.
+  const {rect:r}=painter(ctx),travel=animate?(now/1000*22)%((L.H-125)*2):40;
+  const y=82+Math.min(travel,(L.H-125)*2-travel),x=387,foot=animate?Math.floor(now/140)%2:0;
+  r(x-7,y+4,15,2,"#1b303c");r(x-6,y-3,12,7,"#ede6d6");r(x-3,y-4,5,4,"#ba8152");r(x-7,y+3,3,4+foot,"#e9e4d5");r(x+3,y+3,3,4+(1-foot),"#e9e4d5");
+  r(x+4,y-7,8,7,"#e8d9bb");r(x+5,y-8,3,5,"#b67f51");r(x+9,y-7,3,3,"#a16b49");r(x+9,y-3,1,1,"#252e36");r(x+12,y-2,2,2,"#25323d");
+  r(x-9,y-6+foot*2,4,2,"#e9e4d5");r(x+3,y-1,2,4,"#60c79d");
+}
+function formatMetric(v,suffix=""){return finite(v)?v.toFixed(1)+suffix:"—"}
+function drawFrame(ctx,L,projects,actors,metrics,now,opts={}){
+  const {rect:r,txt:t}=painter(ctx);
+  if(opts.backdrop)ctx.drawImage(opts.backdrop,0,0);else drawScene(ctx,L,opts.night??nightAt());
+  for(let i=0;i<projects.length;i++){
+    const p=projects[i],a=actors.get(p.id),m=a.mode;
+    desk(ctx,L.desks[i],p,m,opts.selected===p.id,now);
+  }
+  // Characters sorted by feet for readable overlapping sprites.
+  const draw=projects.map((p,i)=>({p,a:actors.get(p.id)})).sort((a,b)=>a.a.y-b.a.y);
+  for(const {p,a} of draw)person(ctx,a,p,a.mode,now,opts.selected===p.id);
+  dog(ctx,L,now,opts.animate!==false);
+  // Rack LEDs and a brief espresso steam plume remain purely decorative.
+  const sy=L.H-87,blink=Math.floor(now/350)%5;
+  for(let i=0;i<3;i++)r(420+i*38,sy+11+((blink+i)%5)*7,2,2,metrics?.temp>=75?"#ff9e83":"#acffcf");
+  if(projects.some(p=>actors.get(p.id).mode==="coffee")){
+    const f=Math.floor(now/220)%4;
+    r(431+(f%2),98-f*2,2,2,"#d9d7c6");r(434-(f%2),95-f*2,2,2,"#b9c3c0");
+  }
+  // Actual system metrics on a display in the workspace, separate from fiction.
+  const y=L.H-43;
+  r(47,y-5,275,21,"#132b38");r(48,y-4,273,19,"#1b3948");
+  t("RPi4",55,y+5,8,"#83e9b8","left",true);
+  t("CPU "+formatMetric(metrics?.cpu,"%"),87,y+5,8,"#a9cbd2");t("RAM "+formatMetric(metrics?.ram,"%"),158,y+5,8,"#a9cbd2");t("SoC "+formatMetric(metrics?.temp,"°C"),230,y+5,8,metrics?.temp>=75?"#ff9e83":"#a9cbd2");
+  if(!projects.length){r(62,142,279,69,"#203747");t("Офіс поки порожній",201,163,13,"#e3efef","center",true);t("Додай проєкт до Hub, щоб отримати працівника.",201,184,10,"#a9c8ce","center")}
+}
+function initialActor(p,d,L,now){const m=modeFor(p,now,0),pos=target(d,m,L);return {id:p.id,p,mode:m,x:pos.x,y:pos.y,route:[],coffeeUntil:0}}
+function syncActor(a,p,d,L,now,animate,coffee=false){
+  if((coffee||restartObserved(a.p,p))&&actual(p)==="active"&&now>=a.coffeeUntil)a.coffeeUntil=now+14000;
+  if(actual(p)==="failed"||actual(p)==="inactive"||actual(p)==="unbound")a.coffeeUntil=0;
+  // External automatic restart can be observed before it returns to active.
+  if(actual(p)==="activating"&&p.status?.SubState==="auto-restart")a.coffeeUntil=Math.max(a.coffeeUntil,now+14000);
+  const mode=modeFor(p,now,a.coffeeUntil),old=a.mode;a.p=p;a.mode=mode;
+  if(!animate){Object.assign(a,target(d,mode,L));a.route=[]}
+  else if(mode!==old)a.route=route(a,d,mode,L);
+}
+function identify(canvas,event,L,actors){
+  const rect=canvas.getBoundingClientRect(),x=(event.clientX-rect.left)/rect.width*W,y=(event.clientY-rect.top)/rect.height*L.H;
+  for(const [id,a] of [...actors.entries()].reverse())if(Math.abs(x-a.x)<=12&&y>=a.y-29&&y<=a.y+5)return id;
+  for(let i=0;i<L.desks.length;i++){const d=L.desks[i];if(x>=d.x-5&&x<=d.x+99&&y>=d.y-12&&y<=d.y+70)return [...actors.keys()][i]}
+  return null;
+}
+const e=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function makeOffice(host,data,actions){
+  host.innerHTML='<section class="office-shell"><div class="office-top"><div><div class="office-title"><span class="office-live-dot"></span><h2>Ayla Bot Office</h2></div><p class="muted" id="officeLive">Завантаження…</p></div><div class="office-controls"><button id="officePause" type="button">Ⅱ Пауза</button><button id="officePrev" type="button" aria-label="Попередній поверх">‹</button><span id="officePage" class="muted"></span><button id="officeNext" type="button" aria-label="Наступний поверх">›</button></div></div><div class="office-counts" id="officeCounts"></div><div class="office-layout"><div class="office-map-card"><div class="office-map-scroll" tabindex="0" aria-label="Карта офісу, можна прокручувати горизонтально"><canvas id="officeCanvas" width="560" height="342" aria-label="Піксельний офіс ботів. Для керування обери працівника у списку."></canvas></div><div class="office-map-footer"><span>Натисни на працівника або його стіл, щоб керувати проєктом.</span><span id="officeShift"></span></div></div><div class="office-panel"><h3>Працівники</h3><div id="officeRoster"></div><div id="officeDetail"></div></div></div><div class="office-legend"><span><i class="office-dot work"></i>Робота</span><span><i class="office-dot coffee"></i>Рестарт / кава</span><span><i class="office-dot idle"></i>Відпочинок</span><span><i class="office-dot error"></i>Помилка</span><span>Анімація — метафора стану сервісу, не його реальна діяльність.</span></div></section>';
+  const q=s=>host.querySelector(s),canvas=q("#officeCanvas"),ctx=canvas.getContext("2d");
+  if(!ctx){q("#officeLive").textContent="Canvas не підтримується цим браузером";return {update(){},destroy(){}}}
+  const backing=document.createElement("canvas"),backCtx=backing.getContext("2d");
+  let current=data,projects=[],visible=[],selected=null,index=0,L=layout(0),actors=new Map(),allHistory=new Map(),coffeeTimes=new Map(),seenEvents=new Set(),first=true,connected=true,paused=global.matchMedia?.("(prefers-reduced-motion: reduce)").matches||false,raf=0,lastFrame=0,dead=false,night=nightAt(),lastNightCheck=-Infinity,listKey="",newIds=new Set();
+  function recache(){canvas.width=W;canvas.height=L.H;backing.width=W;backing.height=L.H;drawScene(backCtx,L,night);ctx.imageSmoothingEnabled=false}
+  function rebuild(now){
+    projects=[...(current.projects||[])].sort((a,b)=>Number(a.id)-Number(b.id));index=Math.max(0,Math.min(index,Math.ceil(projects.length/PAGE_SIZE)-1));
+    visible=projects.slice(index*PAGE_SIZE,(index+1)*PAGE_SIZE);
+    if(!visible.some(p=>p.id===selected))selected=visible[0]?.id??null;
+    const keys=visible.map(p=>p.id).join(",");
+    if(keys!==listKey||canvas.height!==layout(visible.length).H){
+      listKey=keys;L=layout(visible.length);actors=new Map(visible.map((p,i)=>{
+        const a=initialActor(p,L.desks[i],L,now);
+        a.coffeeUntil=coffeeTimes.get(p.id)||0;
+        syncActor(a,p,L.desks[i],L,now,false);
+        if(newIds.has(p.id)&&!paused&&connected&&actual(p)==="active"){
+          Object.assign(a,{x:390,y:L.H-35});
+          a.route=route(a,L.desks[i],a.mode,L);
+        }
+        return [p.id,a];
+      }));recache();
+    }
+  }
+  function sync(data,ok=true){
+    if(dead)return;
+    current=data||current;connected=ok;
+    const now=performance.now(),incoming=current.projects||[];
+    if(ok){
+      newIds=new Set(first?[]:incoming.filter(p=>!allHistory.has(p.id)).map(p=>p.id));
+      const ids=new Set(incoming.map(p=>p.id));
+      for(const id of [...allHistory.keys()])if(!ids.has(id)){allHistory.delete(id);coffeeTimes.delete(id)}
+      for(const p of incoming){
+        if(restartObserved(allHistory.get(p.id),p))coffeeTimes.set(p.id,now+14000);
+        if(actual(p)==="activating"&&p.status?.SubState==="auto-restart")coffeeTimes.set(p.id,now+14000);
+        if(["inactive","failed","unbound"].includes(actual(p)))coffeeTimes.delete(p.id);
+        allHistory.set(p.id,p)
+      }
+      for(const event of current.events||[]){
+        if(seenEvents.has(event.id))continue;
+        seenEvents.add(event.id);
+        // On first opening, show only a fresh successful restart, not historical events.
+        const age=Date.now()-Date.parse(event.created_at);
+        if(event.ok&&event.kind==="service"&&/^restart\s/.test(event.message||"")&&ids.has(event.project_id)&&age>=-5000&&age<45000&&(!first||age<15000)){
+          const p=incoming.find(p=>p.id===event.project_id);
+          if(["active","activating"].includes(actual(p)))coffeeTimes.set(event.project_id,now+14000)
+        }
+      }
+      if(seenEvents.size>300)seenEvents=new Set((current.events||[]).map(ev=>ev.id));
+      first=false;
+    }
+    rebuild(now);newIds.clear();
+    for(let i=0;i<visible.length;i++){const p=visible[i],a=actors.get(p.id);a.coffeeUntil=coffeeTimes.get(p.id)||0;syncActor(a,p,L.desks[i],L,now,!paused&&connected)}
+    renderPanel();paint(now,0);start();
+  }
+  function uiMode(p){return modeFor(p,performance.now(),coffeeTimes.get(p.id)||0)}
+  function renderPanel(){
+    host.querySelector(".office-live-dot").classList.toggle("offline",!connected);
+    q("#officeLive").textContent=connected?(projects.length?"Синхронізація зі станами сервісів Hub · кожні ~12 с":"Додай проєкт, щоб заселити офіс"):"Немає зв’язку · показано останні отримані стани";
+    q("#officeCounts").innerHTML=[["Працівники",projects.length,""],["Активні",projects.filter(p=>actual(p)==="active").length,"work"],["Зупинені",projects.filter(p=>actual(p)==="inactive").length,"idle"],["Помилки",projects.filter(p=>actual(p)==="failed").length,"error"]].map(([label,value,cls])=>'<div><span>'+label+'</span><strong class="'+cls+'">'+value+'</strong></div>').join("");
+    q("#officePage").textContent=(index+1)+" / "+Math.max(1,Math.ceil(projects.length/PAGE_SIZE));
+    q("#officePrev").disabled=index===0;q("#officeNext").disabled=(index+1)*PAGE_SIZE>=projects.length;
+    q("#officePause").textContent=paused?"▶ Рух":"Ⅱ Пауза";q("#officePause").setAttribute("aria-pressed",String(paused));
+    q("#officeShift").textContent=night?"☾ Нічна зміна · Київ":"☀ Денна зміна · Київ";
+    q("#officeRoster").innerHTML=visible.length?visible.map(p=>{const mode=uiMode(p);return '<button type="button" data-office-id="'+Number(p.id)+'" class="office-worker '+(selected===p.id?"selected":"")+'" aria-pressed="'+(selected===p.id)+'"><span class="office-dot '+mode+'"></span><span><b>'+e(p.name)+'</b><small>'+e(actualLabel(p))+' · <span data-office-mode="'+Number(p.id)+'">'+e(modes[mode])+'</span></small></span><span>›</span></button>'}).join(""):'<p class="muted">Немає проєктів.</p><button data-action="add" class="primary">＋ Додати проєкт</button>';
+    const p=visible.find(p=>p.id===selected);
+    if(!p){q("#officeDetail").innerHTML="";return}
+    const mode=uiMode(p),id=Number(p.id),links=actions.links(p);
+    q("#officeDetail").innerHTML='<div class="office-detail-head"><div><small>Обраний працівник</small><h3>'+e(p.name)+'</h3><small class="office-unit">'+e(p.service||"Сервіс не прив’язано")+'</small></div><span class="office-status '+mode+'" id="officeCurrentMode">'+e(modes[mode])+'</span></div><div class="office-kpis"><div><small>RAM</small><b>'+e(actions.ram(p))+'</b></div><div><small>CPU</small><b>'+e(percent(p.status?.CPUPercent))+'</b></div><div><small>Робота</small><b>'+e(actions.uptime(p))+'</b></div></div><div class="office-detail-actions">'+links+(p.service?'<button data-action="service" data-id="'+id+'" data-op="'+(actual(p)==="active"?"stop":"start")+'" '+(!connected||["activating","deactivating","unknown"].includes(actual(p))?"disabled":"")+'>'+(actual(p)==="active"?"■ Стоп":"▶ Старт")+'</button><button data-action="service" data-id="'+id+'" data-op="restart" '+(!connected||["activating","deactivating","unknown"].includes(actual(p))?"disabled":"")+'>↻ Рестарт</button>':"")+'<button class="primary" data-action="detail" data-id="'+id+'" '+(!connected?"disabled":"")+'>Керувати →</button></div>';
+  }
+  function choose(id){if(visible.some(p=>p.id===id)){selected=id;renderPanel();paint(performance.now(),0)}}
+  function paint(now,dt){
+    if(now-lastNightCheck>30000){lastNightCheck=now;const newNight=nightAt();
+      if(newNight!==night){night=newNight;recache();q("#officeShift").textContent=night?"☾ Нічна зміна · Київ":"☀ Денна зміна · Київ"}}
+    for(let i=0;i<visible.length;i++){
+      const p=visible[i],a=actors.get(p.id),old=a.mode;
+      syncActor(a,p,L.desks[i],L,now,!paused&&connected);
+      if(!paused&&connected)move(a,dt);
+      if(old!==a.mode){
+        const node=q('[data-office-mode="'+Number(p.id)+'"]');if(node){node.textContent=modes[a.mode];const dot=node.closest("button")?.querySelector(".office-dot");if(dot)dot.className="office-dot "+a.mode}
+        if(selected===p.id){const badge=q("#officeCurrentMode");if(badge){badge.textContent=modes[a.mode];badge.className="office-status "+a.mode}}
+      }
+    }
+    drawFrame(ctx,L,visible,actors,current.metrics||{},(!paused&&connected)?now:0,{backdrop:backing,selected,night,animate:!paused&&connected});
+  }
+  function loop(now){
+    raf=0;if(dead||!host.isConnected||!canvas.isConnected){destroy();return}
+    if(document.hidden||paused||!connected){lastFrame=0;return;}
+    if(!lastFrame||now-lastFrame>=50){const dt=lastFrame?Math.min(.25,(now-lastFrame)/1000):0;lastFrame=now;paint(now,dt)}
+    raf=global.requestAnimationFrame(loop);
+  }
+  function start(){if(!raf&&!paused&&connected&&!document.hidden&&!dead){lastFrame=0;raf=global.requestAnimationFrame(loop)}}
+  function stop(){if(raf)global.cancelAnimationFrame(raf);raf=0;lastFrame=0}
+  function visibility(){if(document.hidden)stop();else{paint(performance.now(),0);start()}}
+  function destroy(){dead=true;stop();document.removeEventListener("visibilitychange",visibility)}
+  q("#officePause").onclick=()=>{paused=!paused;if(paused)stop();sync(current,connected)};
+  function turn(delta){index+=delta;selected=null;listKey="!";rebuild(performance.now());renderPanel();paint(performance.now(),0)}
+  q("#officePrev").onclick=()=>turn(-1);q("#officeNext").onclick=()=>turn(1);
+  q("#officeRoster").addEventListener("click",event=>{const b=event.target.closest("[data-office-id]");if(b)choose(Number(b.dataset.officeId))});
+  canvas.addEventListener("click",event=>{const id=identify(canvas,event,L,actors);if(id!=null)choose(id)});
+  document.addEventListener("visibilitychange",visibility);
+  // Initialize the empty scene too (a zero-project account is valid).
+  recache();sync(data,true);
+  return {update(data,ok=true){if(!ok)stop();sync(data,ok)},destroy,hasCanvas(){return canvas.isConnected&&!dead}};
+}
+const exported={mount:makeOffice,layout,seat,target,route,move,modeFor,actual,actualLabel,restartObserved,nightAt,initialActor,syncActor,drawScene,drawFrame,identify,W,PAGE_SIZE};
+if(typeof module!=="undefined"&&module.exports)module.exports=exported;else global.AylaOffice=exported;
+})(typeof window!=="undefined"?window:globalThis);

@@ -1,0 +1,85 @@
+"use strict";
+// Dependency-free tests; run with node tests/test_office.js (Node is not required at runtime).
+const assert=require("node:assert/strict"),of=require("../static/office.js");
+function p(id,active="active",extra={}){return {id,name:"Worker "+id,service:"bot-"+id+".service",status:{ActiveState:active,MainPID:100+id,NRestarts:"0",CPUPercent:10,...extra}}}
+let tests=0;function test(name,fn){fn();tests++;console.log("OK",name)}
+test("state mappings",()=>{
+  assert.equal(of.modeFor(p(1)),"work");assert.equal(of.modeFor(p(1,"active",{CPUPercent:70})),"busy");
+  assert.equal(of.modeFor(p(1),100,200),"coffee");assert.equal(of.modeFor(p(1),200,200),"work");
+  assert.equal(of.modeFor(p(1,"activating")),"enter");assert.equal(of.modeFor(p(1,"activating",{SubState:"auto-restart"})),"coffee");
+  assert.equal(of.modeFor(p(1,"failed"),0,500),"error");assert.equal(of.modeFor(p(1,"inactive")),"idle");
+  assert.equal(of.modeFor(p(1,"deactivating")),"leaving");assert.equal(of.modeFor({...p(1),service:""}),"unbound");
+  assert.equal(of.modeFor(p(1,"unknown")),"unknown");
+});
+test("restart detection is based on process identity or restart count",()=>{
+  assert.equal(of.restartObserved(p(1),p(1,"active",{MainPID:300})),true);
+  assert.equal(of.restartObserved(p(1),p(1,"active",{NRestarts:"1"})),true);
+  assert.equal(of.restartObserved(p(1),p(1)),false);
+  assert.equal(of.restartObserved(p(1,"inactive",{MainPID:0}),p(1)),false);
+  assert.equal(of.restartObserved(p(1),p(1,"failed",{MainPID:0})),false);
+  assert.equal(of.restartObserved(p(1),{...p(1),service:"other.service"}),false);
+});
+test("walk to coffee and return; errors override break",()=>{
+  const L=of.layout(6),d=L.desks[0],a=of.initialActor(p(1),d,L,0);
+  of.syncActor(a,p(1,"active",{MainPID:300}),d,L,100,true);
+  assert.equal(a.mode,"coffee");assert.ok(a.route.length>=3);
+  for(let i=0;i<100;i++)of.move(a,.1);
+  assert.deepEqual({x:a.x,y:a.y},of.target(d,"coffee",L));
+  of.syncActor(a,p(1,"active",{MainPID:300}),d,L,16000,true);
+  assert.equal(a.mode,"work");
+  for(let i=0;i<100;i++)of.move(a,.1);
+  assert.deepEqual({x:a.x,y:a.y},of.seat(d));
+  of.syncActor(a,p(1,"failed"),d,L,16001,true);assert.equal(a.mode,"error");
+});
+test("stop, start, reduced-motion, lobby positions",()=>{
+  const L=of.layout(6),d=L.desks[5],a=of.initialActor(p(6),d,L,0);
+  of.syncActor(a,p(6,"inactive"),d,L,1,false);assert.equal(a.mode,"idle");
+  assert.deepEqual({x:a.x,y:a.y},of.target(d,"idle",L));
+  of.syncActor(a,p(6,"activating"),d,L,2,true);assert.equal(a.mode,"enter");
+  for(let i=0;i<100;i++)of.move(a,.1);
+  assert.deepEqual({x:a.x,y:a.y},of.target(d,"enter",L));
+  of.syncActor(a,p(6),d,L,3,false);assert.deepEqual({x:a.x,y:a.y},of.seat(d));
+});
+test("layout and pointer hit testing",()=>{
+  for(const n of [0,1,6,7,12]){
+    const L=of.layout(n);assert.equal(L.desks.length,n);assert.ok(L.H>=342);
+    for(const d of L.desks){assert.ok(d.x+99<380);assert.ok(d.y+70<L.H-25)}
+  }
+  const L=of.layout(3),actors=new Map([1,2,3].map((id,i)=>[id,of.initialActor(p(id),L.desks[i],L,0)]));
+  const canvas={getBoundingClientRect:()=>({left:10,top:20,width:1120,height:L.H*2})},d=L.desks[1];
+  assert.equal(of.identify(canvas,{clientX:10+2*(d.x+12),clientY:20+2*(d.y+10)},L,actors),2);
+  assert.equal(of.identify(canvas,{clientX:12,clientY:22},L,actors),null);
+});
+test("day/night Kyiv time",()=>{
+  assert.equal(of.nightAt(new Date("2026-12-28T12:00:00Z")),false);
+  assert.equal(of.nightAt(new Date("2026-12-28T22:00:00Z")),true);
+});
+test("mount lifecycle, roster, pagination and offline controls",()=>{
+  const noop=()=>{},ctx={fillRect:noop,beginPath:noop,moveTo:noop,lineTo:noop,stroke:noop,fillText:noop,drawImage:noop,measureText:t=>({width:String(t).length*5})};
+  const nodes=new Map(),listeners=new Map(),queue=new Map();let next=0;
+  function node(){return {innerHTML:"",textContent:"",isConnected:true,disabled:false,onclick:null,classList:{toggle:noop},setAttribute:noop,addEventListener:noop,getContext:()=>ctx,getBoundingClientRect:()=>({left:0,top:0,width:560,height:342})}}
+  const host=node();host.querySelector=s=>{if(!nodes.has(s))nodes.set(s,node());return nodes.get(s)};
+  global.document={hidden:false,createElement:node,addEventListener:(n,f)=>listeners.set(n,f),removeEventListener:(n)=>listeners.delete(n)};
+  global.requestAnimationFrame=f=>{queue.set(++next,f);return next};global.cancelAnimationFrame=i=>queue.delete(i);
+  global.matchMedia=()=>({matches:false});
+  const projects=Array.from({length:13},(_,i)=>p(i+1));
+  projects[0].name='<img src=x onerror=alert(1)>';
+  const data={projects,events:[],metrics:{cpu:10,ram:20,temp:48}};
+  const app=of.mount(host,data,{ram:()=> "10 МБ",uptime:()=> "5 хв",links:()=>""});
+  assert.equal(host.querySelector("#officePage").textContent,"1 / 2");
+  assert.ok(!host.querySelector("#officeRoster").innerHTML.includes("<img"));
+  assert.ok(host.querySelector("#officeRoster").innerHTML.includes("&lt;img"));
+  assert.equal(queue.size,1);
+  host.querySelector("#officeNext").onclick();assert.equal(host.querySelector("#officePage").textContent,"2 / 2");
+  assert.match(host.querySelector("#officeRoster").innerHTML,/Worker 13/);
+  host.querySelector("#officePrev").onclick();assert.equal(host.querySelector("#officePage").textContent,"1 / 2");
+  host.querySelector("#officePause").onclick();assert.equal(queue.size,0);
+  host.querySelector("#officePause").onclick();assert.equal(queue.size,1);
+  document.hidden=true;listeners.get("visibilitychange")();assert.equal(queue.size,0);
+  document.hidden=false;listeners.get("visibilitychange")();assert.equal(queue.size,1);
+  app.update(data,false);assert.equal(queue.size,0);assert.match(host.querySelector("#officeLive").textContent,/Немає зв’язку/);
+  assert.match(host.querySelector("#officeDetail").innerHTML,/disabled/);
+  app.update(data,true);assert.equal(queue.size,1);
+  app.destroy();assert.equal(queue.size,0);assert.equal(listeners.size,0);assert.equal(app.hasCanvas(),false);
+});
+console.log(tests+" office tests passed.");
