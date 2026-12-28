@@ -68,13 +68,16 @@ class Integration(unittest.TestCase):
     def test_01_auth_discovery(self):
         self.call("dashboard",status=401)
         self.call("ports",status=401)
+        self.call("storage",status=401)
+        self.call("storage/scan",{},status=401)
+        self.call("storage/preview",{"id":1},status=401)
         self.call("hub/status",status=401)
         self.call("hub/restart",{"confirm":"ayla-hub-2027.service"},status=401)
         self.assertFalse(self.call("session")["authenticated"])
         self.call("login",{"password":"wrong"},status=401)
         type(self).csrf=self.call("login",{"password":PASSWORD})["csrf"]
         self.assertTrue(self.call("session")["authenticated"])
-        self.assertEqual(self.call("config")["hub_version"],"1.5")
+        self.assertEqual(self.call("config")["hub_version"],"1.6")
         session=self.call("session")
         self.assertEqual(len(session["instance_id"]),24)
         status=self.call("hub/status")
@@ -85,11 +88,11 @@ class Integration(unittest.TestCase):
         self.call("hub/restart",{"confirm":"ayla-hub.service"},status=400)
         self.call("hub/restart",{"confirm":"ayla-hub-2027.service","op":"stop"},status=400)
         self.call("hub/restart",{"confirm":"ayla-hub-2027.service"},status=409)
-        with urllib.request.urlopen(self.base+"/office.js?v=1.5") as response:
+        with urllib.request.urlopen(self.base+"/office.js?v=1.6") as response:
             self.assertIn(b"AylaOffice",response.read())
             self.assertIn("script-src 'self'",response.headers["Content-Security-Policy"])
         with urllib.request.urlopen(self.base+"/") as response:
-            self.assertIn(b'/office.js?v=1.5',response.read())
+            self.assertIn(b'/office.js?v=1.6',response.read())
         found=self.call("discovery")
         self.assertIn(str(self.p),[p["path"] for p in found])
         self.call("projects",{"name":"bad","path":"/etc"},status=403)
@@ -108,6 +111,43 @@ class Integration(unittest.TestCase):
         self.assertIn("folders",self.call("catalog"))
         self.call("catalog/service",{"unit":"ayla-hub-2027.service","op":"delete","confirm":"ayla-hub-2027.service"},status=400)
         self.assertEqual(self.call("dashboard")["projects"][0]["name"],"Sample")
+    def test_01b_storage(self):
+        with urllib.request.urlopen(self.base+"/storage.js?v=1.6") as response:
+            self.assertIn(b"AylaStorage",response.read())
+        self.call("storage/scan",{},csrf=False,status=403)
+        self.call("storage/preview",{"id":self.pid},csrf=False,status=403)
+        self.call("storage/clean",{"token":"bad","confirm":"CLEAR PYC"},status=409)
+        first=self.call("storage")
+        self.assertIn("current_disk",first)
+        r=self.call("storage/scan",{})
+        self.assertTrue(r["accepted"])
+        for i in range(100):
+            result=self.call("storage")
+            if not result["running"] and result["snapshot"]: break
+            time.sleep(.03)
+        else: self.fail("storage scan did not finish")
+        folders=result["snapshot"]["folders"]
+        row=next(x for x in folders if x["path"]==str(self.p))
+        self.assertEqual(row["kind"],"project")
+        self.assertGreater(row["categories"]["database"],0)
+        self.assertFalse(any(".env" in f["path"] for f in row["largest"]))
+        self.assertFalse(self.call("storage/scan",{})["accepted"])
+        with sqlite3.connect(Path(self.tmp.name)/"hubdata"/"hub.sqlite") as c:
+            self.assertGreater(c.execute("SELECT count(*) FROM storage_samples").fetchone()[0],0)
+        if result["cleanup_supported"]:
+            cache=self.p/"__pycache__";cache.mkdir(exist_ok=True)
+            f=cache/"main.cpython-313.pyc"; f.write_bytes(b"test cached bytecode")
+            os.utime(f,(time.time()-9*86400,time.time()-9*86400))
+            preview=self.call("storage/preview",{"id":self.pid})
+            self.assertEqual([x["path"] for x in preview["files"]],["__pycache__/main.cpython-313.pyc"])
+            self.assertTrue(f.exists())
+            self.call("storage/clean",{"token":preview["token"],"confirm":"bad"},status=400)
+            result=self.call("storage/clean",{"token":preview["token"],"confirm":"CLEAR PYC"})
+            self.assertEqual(result["removed"],1)
+            self.assertFalse(f.exists())
+            self.assertTrue((self.p/"main.py").exists())
+            self.assertTrue((self.p/"test.sqlite").exists())
+            self.call("storage/clean",{"token":preview["token"],"confirm":"CLEAR PYC"},status=409)
     def test_02_files(self):
         prefix=f"p/{self.pid}/"
         listing=self.call(prefix+"files")

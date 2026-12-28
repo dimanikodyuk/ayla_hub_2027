@@ -28,6 +28,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import storage_intelligence as storage_engine
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("AYLA_HUB_DATA", str(BASE / "data"))).resolve()
@@ -89,6 +90,9 @@ def init():
         CREATE TABLE IF NOT EXISTS trash (
           id INTEGER PRIMARY KEY, original TEXT NOT NULL, stored TEXT NOT NULL,
           created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS storage_samples (
+          id INTEGER PRIMARY KEY, epoch REAL NOT NULL, payload TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS events (
           id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, project_id INTEGER,
@@ -1189,11 +1193,66 @@ def guarded(pid, operation):
     finally:
         with LOCK: BUSY.discard(pid)
 
+STORAGE = storage_engine.Storage(connect, lambda: cfg()["roots"], projects, BASE, DATA)
+CLEAN_PREVIEWS = {}
+CLEAN_LOCK = threading.Lock()
+
+def storage_preview(data):
+    if not storage_engine.SECURE_FD:
+        raise HubError("Безпечне очищення доступне лише на Linux", 400)
+    pid = data.get("id")
+    if type(pid) is not int:
+        raise HubError("Обери зареєстрований проєкт")
+    p = project(pid)
+    root = safe_root(p["path"])
+    if root != Path(p["path"]):
+        raise HubError("Шлях проєкту змінився або містить символічне посилання",409)
+    if not CLEAN_LOCK.acquire(blocking=False):
+        raise HubError("Інша операція очищення вже виконується", 409)
+    try:
+        preview = storage_engine.cleanup_preview(root)
+        token = secrets.token_urlsafe(24)
+        now = time.monotonic()
+        for k in list(CLEAN_PREVIEWS):
+            if CLEAN_PREVIEWS[k]["expires"] <= now or CLEAN_PREVIEWS[k]["id"] == pid:
+                del CLEAN_PREVIEWS[k]
+        if len(CLEAN_PREVIEWS) >= 12:
+            del CLEAN_PREVIEWS[next(iter(CLEAN_PREVIEWS))]
+        CLEAN_PREVIEWS[token] = {"id": pid, "path":str(root), "expires":now+storage_engine.CLEAN_TTL, "preview":preview}
+        return {"token":token, "id":pid, "name":p["name"], "expires_in":storage_engine.CLEAN_TTL,
+                "limited":preview["limited"], "errors":preview["errors"],
+                "allocated":sum(c["allocated"] for c in preview["candidates"]),
+                "files":[{"path":c["path"],"allocated":c["allocated"]} for c in preview["candidates"]]}
+    finally:
+        CLEAN_LOCK.release()
+
+def storage_cleanup(data):
+    token = data.get("token")
+    if not isinstance(token,str) or data.get("confirm") != "CLEAR PYC":
+        raise HubError("Потрібне точне підтвердження CLEAR PYC")
+    if not CLEAN_LOCK.acquire(blocking=False):
+        raise HubError("Інша операція очищення вже виконується", 409)
+    try:
+        saved = CLEAN_PREVIEWS.pop(token, None)
+        if not saved or saved["expires"] < time.monotonic():
+            raise HubError("Попередній перегляд прострочений. Створи новий.",409)
+        p = project(saved["id"])
+        root = safe_root(p["path"])
+        if str(root) != saved["path"]:
+            raise HubError("Шлях проєкту змінився",409)
+        def execute():
+            r = storage_engine.cleanup_confirm(root,saved["preview"])
+            event("storage","Очищено Python-кеш: "+p["name"]+" · "+str(r["removed"])+" файлів; пропущено "+str(r["skipped"]),p["id"])
+            return r
+        return guarded(p["id"],execute)
+    finally:
+        CLEAN_LOCK.release()
+
 def auth_hash(password,salt):
     return hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(salt),350_000).hex()
 
 class Handler(BaseHTTPRequestHandler):
-    server_version="AylaHub2027/1.5"
+    server_version="AylaHub2027/1.6"
     def log_message(self,fmt,*args):
         # Never log request bodies or passwords.
         print("%s %s"%(self.client_address[0],fmt%args),flush=True)
@@ -1237,7 +1296,7 @@ class Handler(BaseHTTPRequestHandler):
             u=urllib.parse.urlsplit(self.path)
             path=u.path
             q={k:v[-1] for k,v in urllib.parse.parse_qs(u.query).items()}
-            if method=="GET" and path in {"/","/app.js","/office.js","/style.css","/favicon.svg"}:
+            if method=="GET" and path in {"/","/app.js","/office.js","/storage.js","/style.css","/favicon.svg"}:
                 f=STATIC/("index.html" if path=="/" else path[1:])
                 raw=f.read_bytes(); self.send_response(200); self.headers_common()
                 self.send_header("Content-Type",(mimetypes.guess_type(f)[0] or "application/octet-stream")+"; charset=utf-8")
@@ -1306,12 +1365,17 @@ class Handler(BaseHTTPRequestHandler):
             elif path=="/api/catalog/service" and method=="POST": out=guarded("catalog",lambda:catalog_service(data))
             elif path=="/api/catalog/trash" and method=="POST": out=guarded("catalog",lambda:trash_folder(data))
             elif path=="/api/catalog/restore" and method=="POST": out=guarded("catalog",lambda:restore_folder(data))
+            elif path=="/api/storage" and method=="GET": out=STORAGE.status()
+            elif path=="/api/storage/scan" and method=="POST":
+                out=STORAGE.start(system=data.get("system") is True)
+            elif path=="/api/storage/preview" and method=="POST": out=storage_preview(data)
+            elif path=="/api/storage/clean" and method=="POST": out=storage_cleanup(data)
             elif path=="/api/hub/status" and method=="GET": out=self_hub_status()
-            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.5","since":START}
+            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.6","since":START}
             elif path=="/api/projects" and method=="POST": out=save_project(data)
             elif path=="/api/projects/create" and method=="POST": out=guarded("create",lambda:create_project(data))
             elif path=="/api/export" and method=="GET":
-                out={"version":"1.5","exported_at":stamp(),"projects":projects()}
+                out={"version":"1.6","exported_at":stamp(),"projects":projects()}
             elif path=="/api/events" and method=="GET":
                 with connect() as c: out=[dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 200")]
             elif path.startswith("/api/p/"):
@@ -1397,6 +1461,7 @@ def main():
     if not CONFIG.exists(): raise SystemExit("Спершу в терміналі: python hub.py --configure" if IS_WINDOWS else "Спершу: python3 hub.py --configure")
     init()
     threading.Thread(target=sampler,daemon=True).start()
+    threading.Thread(target=STORAGE.schedule,daemon=True,name="storage-scheduler").start()
     print(f"Ayla Hub: http://{args.host}:{args.port}",flush=True)
     Server((args.host,args.port),Handler).serve_forever()
 
