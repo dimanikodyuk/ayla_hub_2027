@@ -209,10 +209,143 @@ function dogPosition(L,now,animate=true){
   else{t-=side;y+=Math.max(0,length-t*22);dir=-1}
   return {x,y,direction:dir,mode,step:animate?Math.floor(now/120)%4:0};
 }
-function dog(ctx,L,now,animate){
+// A family visit is a local, deterministic animation, never a server action.
+// The two tracks split the desks between them, then meet for coffee and play.
+const familyNames=["Дмитро","Наталка"];
+const familyColors=["#69c5de","#e3a0c1"];
+function familyTrack(start){
+  const segments=[];let at={...start},clock=0;
+  function go(x,y,phase="walk"){
+    const distance=Math.hypot(x-at.x,y-at.y);
+    if(distance<.1)return;
+    const duration=distance/67*1000;
+    segments.push({from:{...at},to:{x,y},start:clock,end:clock+duration,phase,moving:true});
+    clock+=duration;at={x,y};
+  }
+  function hold(ms,phase,desk=null){
+    if(ms<=0)return;
+    segments.push({from:{...at},to:{...at},start:clock,end:clock+ms,phase,desk,moving:false});
+    clock+=ms;
+  }
+  return {segments,go,hold,get time(){return clock}};
+}
+function buildVisitPlan(L){
+  const tracks=[0,1].map(owner=>{
+    const lane=owner===0?380:399,track=familyTrack({x:owner===0?374:394,y:L.H-24});
+    track.go(lane,L.H-33,"entry");track.go(lane,L.H-68,"entry");
+    // Split work by desk index; the free aisle below each row is used
+    // for navigation and the gap to its right for inspection.
+    for(const d of L.desks.filter(d=>d.i%2===owner)){
+      const x=d.x+103,aisle=d.y+80;
+      track.go(lane,aisle,"patrol");track.go(x,aisle,"patrol");
+      track.go(x,d.y+45,"patrol");track.hold(1900,"inspect",d.i);
+      track.go(x,aisle,"patrol");track.go(lane,aisle,"patrol");
+    }
+    track.go(lane,145,"coffee-walk");track.go(owner===0?451:485,145,"coffee-walk");
+    return {owner,lane,track};
+  });
+  const coffeeStart=Math.max(...tracks.map(v=>v.track.time));
+  for(const {track} of tracks){track.hold(coffeeStart-track.time,"waiting");track.hold(7400,"coffee")}
+  const approachStart=coffeeStart+7400;
+  for(const {owner,lane,track} of tracks){
+    track.go(lane,145,"play-walk");track.go(lane,228,"play-walk");track.go(owner===0?418:521,228,"play-walk");
+  }
+  const playStart=Math.max(...tracks.map(v=>v.track.time))+750;
+  for(const {track} of tracks){track.hold(playStart-track.time,"waiting-play");track.hold(9000,"play")}
+  const playEnd=playStart+9000,dogEnd=playEnd+3500;
+  for(const {owner,lane,track} of tracks){
+    track.go(lane,228,"leave");track.go(lane,L.H-33,"leave");track.go(owner===0?374:394,L.H-24,"leave");
+  }
+  const end=Math.max(dogEnd,...tracks.map(v=>v.track.time));
+  return {tracks:tracks.map(v=>v.track.segments),coffeeStart,approachStart,playStart,playEnd,dogEnd,end,cycle:end+39000};
+}
+function trackPose(track,t,owner){
+  const seg=track.find(s=>t>=s.start&&t<s.end);
+  if(!seg)return null;
+  const k=seg.moving?(t-seg.start)/(seg.end-seg.start):0;
+  return {owner,name:familyNames[owner],x:seg.from.x+(seg.to.x-seg.from.x)*k,y:seg.from.y+(seg.to.y-seg.from.y)*k,
+    moving:seg.moving,phase:seg.phase,desk:seg.desk,direction:seg.to.x<seg.from.x?-1:1};
+}
+function pathPose(points,progress){
+  const lengths=points.slice(1).map((p,i)=>Math.hypot(p.x-points[i].x,p.y-points[i].y)),total=lengths.reduce((a,b)=>a+b,0);
+  let remaining=Math.max(0,Math.min(1,progress))*total;
+  for(let i=0;i<lengths.length;i++){
+    if(remaining<=lengths[i]||i===lengths.length-1){
+      const p=points[i],q=points[i+1],k=lengths[i]?Math.min(1,remaining/lengths[i]):1;
+      return {x:p.x+(q.x-p.x)*k,y:p.y+(q.y-p.y)*k,direction:q.x<p.x?-1:1};
+    }
+    remaining-=lengths[i];
+  }
+  return {...points[0],direction:1};
+}
+function ballPose(t){
+  const a=Math.max(0,t)%3600/1800,k=a<1?a:2-a;
+  return {x:443+53*k,y:224-9*Math.sin(Math.PI*k),direction:a<1?1:-1};
+}
+function playDog(t){
+  // Chase a ball with a short reaction delay, staying between the owners.
+  const ball=ballPose(Math.max(0,t-280));
+  return {x:Math.max(438,Math.min(501,ball.x+(ball.direction===1?-12:12))),y:237,direction:ball.direction};
+}
+function visitScene(L,plan,clock,start){
+  if(!plan||clock<start)return null;
+  const t=(clock-start)%plan.cycle,base=clock-t;
+  if(t>=plan.end)return null;
+  const owners=plan.tracks.map((v,i)=>trackPose(v,t,i)).filter(Boolean);
+  let dog=null,ball=null;
+  const pawStep=Math.floor(clock/120)%4;
+  if(t>=plan.approachStart&&t<plan.playStart){
+    const from=dogPosition(L,base+plan.approachStart,true),to=playDog(0);
+    dog={...pathPose([from,{x:388,y:from.y},{x:388,y:237},to],(t-plan.approachStart)/(plan.playStart-plan.approachStart)),mode:"walk",step:pawStep};
+  }else if(t>=plan.playStart&&t<plan.playEnd){
+    ball=ballPose(t-plan.playStart);
+    dog={...playDog(t-plan.playStart),mode:"walk",step:pawStep};
+  }else if(t>=plan.playEnd&&t<plan.dogEnd){
+    const from=playDog(plan.playEnd-plan.playStart),to=dogPosition(L,base+plan.dogEnd,true);
+    dog={...pathPose([from,{x:388,y:237},{x:388,y:to.y},to],(t-plan.playEnd)/(plan.dogEnd-plan.playEnd)),mode:"walk",step:pawStep};
+  }
+  const phase=t<plan.coffeeStart?(owners.some(p=>p.phase==="inspect"||p.phase==="patrol")?"Обхід робочих місць":"Дмитро й Наталка в офісі"):t<plan.approachStart?"Розмова за кавою":t<plan.playStart?"Айла поспішає до родини":t<plan.playEnd?"Гра з Айлою": "Родина прощається";
+  return {owners,dog,ball,phase,t};
+}
+function ownerSprite(ctx,a,projects,now,play){
+  const {rect:r,txt:t}=painter(ctx),x=Math.round(a.x*2)/2,y=Math.round(a.y*2)/2;
+  const female=a.owner===1,shirt=familyColors[a.owner],hair=female?"#765041":"#3b3338",sk="#edc1a0";
+  const step=a.moving?Math.floor(now/125)%2:0,gesture=a.phase==="play"?Math.floor(now/250)%2:0;
+  // Original two-tone outfits, slightly taller than the worker sprites.
+  r(x-9,y+1,18,2.5,"#172832");
+  if(female){r(x-8,y-25,16,14,hair);r(x-9,y-18,3,9,hair);r(x+6,y-18,3,10,hair)}
+  r(x-7,y-6,5,6+step,"#293b4b");r(x+2,y-6,5,7-step,"#293b4b");
+  r(x-7,y-1+step,6,2,"#202a35");r(x+1,y-step,7,2,"#202a35");
+  r(x-7.5,y-16,15,10.5,shirt);r(x-6.5,y-14,2,7,"#ffffff25");r(x+5,y-15,2,8,"#25334030");
+  r(x-2,y-16,4,2.5,sk);r(x-9.5,y-14,4,7,shirt);r(x+5.5,y-14-gesture*2,4,7,shirt);
+  r(x-10,y-8,4,3,sk);r(x+6,y-8-gesture*2,4,3,sk);
+  r(x-7,y-25,14,10,sk);r(x-5.5,y-27,11,3,hair);r(x-7,y-25,14,4,hair);
+  r(x-7,y-21,2.5,3,hair);r(x+5,y-21,2,3,hair);
+  if(female){r(x-8,y-21,3,9,hair);r(x+5.5,y-22,3,10,hair);r(x-6,y-25,1.5,9,"#ffffff18")}
+  r(x-4,y-20,2,2,"#26303a");r(x+3,y-20,2,2,"#26303a");r(x-1.5,y-17,3,1,"#9f645e");
+  if(!female)r(x-5,y-16,10,1.2,"#8d6557");
+  // Distinguish family visitors from project workers by named labels.
+  const labelWidth=female?32:32;
+  r(x-labelWidth/2,y+4,labelWidth,9,"#142937");r(x-labelWidth/2,y+12,labelWidth,.7,shirt);
+  t(a.name,x,y+8.5,6.7,shirt,"center",true);
+  let bubble="",bc="#e9f1f2",bg="#294452";
+  if(a.phase==="inspect"){
+    const p=projects[a.desk],status=p?actual(p):"unknown";
+    bubble=status==="active"?"✓":status==="failed"?"!":status==="inactive"?"—":"?";
+    bc=status==="active"?"#8ff2bb":status==="failed"?"#ffb1b3":"#efcf90";
+  }else if(a.phase==="coffee"){
+    // Tiny cup at the hand; the talk bubbles alternate.
+    r(x+7,y-13,5,5,"#eee2ce");r(x+12,y-12,2,3,"#d6c4a8");r(x+8,y-13,3,1,"#7b5740");
+    if(Math.floor(now/1200)%2===a.owner){bubble="…";bc="#f4ddc2"}
+  }else if(a.phase==="play"&&play&&Math.floor(now/850)%2===a.owner){
+    bubble="♥";bc="#f5a9ca";
+  }
+  if(bubble){r(x-9,y-40,18,11,bg);r(x-1,y-29,3,2,bg);t(bubble,x,y-34.5,9,bc,"center",true)}
+}
+function dog(ctx,L,now,animate,override=null,sceneClock=now){
   // Ayla: an original white-and-russet Jack Russell, with floppy ears and
   // alert eyes. A small side-facing trot with alternating paws and wagging tail.
-  const {rect:r,txt:t}=painter(ctx),pos=dogPosition(L,now,animate);
+  const {rect:r,txt:t}=painter(ctx),pos=override||dogPosition(L,sceneClock,animate);
   const {direction:dir,step}=pos,x=Math.round(pos.x),y=Math.round(pos.y)-(pos.mode==="walk"&&(step===1||step===3)?.5:0);
   function px(a,b,w,h,c){r(x+(dir===1?a:-a-w),y+b,w,h,c)}
   const white="#f6f2e7",shade="#d4c9b8",tan="#c48b54",dark="#33414a",brown="#94623c";
@@ -253,13 +386,20 @@ function drawFrame(ctx,L,projects,actors,metrics,now,opts={}){
     desk(ctx,L.desks[i],p,m,opts.selected===p.id,now);
   }
   // Characters sorted by feet for readable overlapping sprites.
-  const draw=projects.map((p,i)=>({p,a:actors.get(p.id)})).sort((a,b)=>a.a.y-b.a.y);
-  for(const {p,a} of draw)person(ctx,a,p,a.mode,now,opts.selected===p.id);
-  dog(ctx,L,now,opts.animate!==false);
+  const visit=opts.visit;
+  const draw=[...projects.map(p=>({p,a:actors.get(p.id)})),...(visit?.owners||[]).map(a=>({p:null,a}))].sort((a,b)=>a.a.y-b.a.y);
+  for(const {p,a} of draw){
+    if(p)person(ctx,a,p,a.mode,now,opts.selected===p.id);
+    else ownerSprite(ctx,a,projects,now,visit?.ball);
+  }
+  dog(ctx,L,now,opts.animate!==false,visit?.dog,opts.sceneClock??now);
+  if(visit?.ball){
+    const {x,y}=visit.ball;r(x-3,235,6,1.5,"#253a3e");r(x-2.5,y-2.5,5,5,"#f0bd6d");r(x-1.5,y-2,2,1,"#fff0b7");r(x+1,y,1.5,1.5,"#bb8249");
+  }
   // Rack LEDs and a brief espresso steam plume remain purely decorative.
   const sy=L.H-87,blink=Math.floor(now/350)%5;
   for(let i=0;i<3;i++)r(420+i*38,sy+11+((blink+i)%5)*7,2,2,metrics?.temp>=75?"#ff9e83":"#acffcf");
-  if(projects.some(p=>actors.get(p.id).mode==="coffee")){
+  if(projects.some(p=>actors.get(p.id).mode==="coffee")||visit?.owners.some(a=>a.phase==="coffee")){
     const f=Math.floor(now/220)%4;
     r(431+(f%2),98-f*2,2,2,"#d9d7c6");r(434-(f%2),95-f*2,2,2,"#b9c3c0");
   }
@@ -288,11 +428,11 @@ function identify(canvas,event,L,actors){
 }
 const e=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function makeOffice(host,data,actions){
-  host.innerHTML='<section class="office-shell"><div class="office-top"><div><div class="office-title"><span class="office-live-dot"></span><h2>Ayla Bot Office</h2></div><p class="muted" id="officeLive">Завантаження…</p></div><div class="office-controls"><button id="officePause" type="button">Ⅱ Пауза</button><button id="officePrev" type="button" aria-label="Попередній поверх">‹</button><span id="officePage" class="muted"></span><button id="officeNext" type="button" aria-label="Наступний поверх">›</button></div></div><div class="office-counts" id="officeCounts"></div><div class="office-layout"><div class="office-map-card"><div class="office-map-scroll" tabindex="0" aria-label="Карта офісу, можна прокручувати горизонтально"><canvas id="officeCanvas" width="560" height="342" aria-label="Піксельний офіс ботів. Для керування обери працівника у списку."></canvas></div><div class="office-map-footer"><span>Натисни на працівника або його стіл, щоб керувати проєктом.</span><span id="officeShift"></span></div></div><div class="office-panel"><h3>Працівники</h3><div id="officeRoster"></div><div id="officeDetail"></div></div></div><div class="office-legend"><span><i class="office-dot work"></i>Робота</span><span><i class="office-dot coffee"></i>Рестарт / кава</span><span><i class="office-dot idle"></i>Відпочинок</span><span><i class="office-dot error"></i>Помилка</span><span>Анімація — метафора стану сервісу, не його реальна діяльність.</span></div></section>';
+  host.innerHTML='<section class="office-shell"><div class="office-top"><div><div class="office-title"><span class="office-live-dot"></span><h2>Ayla Bot Office</h2></div><p class="muted" id="officeLive">Завантаження…</p></div><div class="office-controls"><button id="officeVisit" type="button" title="Запустити декоративний візит Дмитра та Наталки">◇ Візит зараз</button><button id="officePause" type="button">Ⅱ Пауза</button><button id="officePrev" type="button" aria-label="Попередній поверх">‹</button><span id="officePage" class="muted"></span><button id="officeNext" type="button" aria-label="Наступний поверх">›</button></div></div><div class="office-counts" id="officeCounts"></div><div class="office-layout"><div class="office-map-card"><div class="office-map-scroll" tabindex="0" aria-label="Карта офісу, можна прокручувати горизонтально"><canvas id="officeCanvas" width="560" height="342" aria-label="Піксельний офіс ботів. Для керування обери працівника у списку."></canvas></div><div class="office-map-footer"><span>Натисни на працівника або його стіл, щоб керувати проєктом.</span><span id="officeShift"></span></div><div class="office-family-strip"><span class="family-symbol">♡</span><div><b>Дмитро, Наталка та Айла</b><small id="officeFamilyStatus">В очікуванні візиту</small></div></div></div><div class="office-panel"><h3>Працівники</h3><div id="officeRoster"></div><div id="officeDetail"></div></div></div><div class="office-legend"><span><i class="office-dot work"></i>Робота</span><span><i class="office-dot coffee"></i>Рестарт / кава</span><span><i class="office-dot idle"></i>Відпочинок</span><span><i class="office-dot error"></i>Помилка</span><span>Анімація — метафора стану сервісу. Сімейні візити декоративні, не керують ботами.</span></div></section>';
   const q=s=>host.querySelector(s),canvas=q("#officeCanvas"),ctx=canvas.getContext("2d");
   if(!ctx){q("#officeLive").textContent="Canvas не підтримується цим браузером";return {update(){},destroy(){}}}
   const backing=document.createElement("canvas"),backCtx=backing.getContext("2d");
-  let current=data,projects=[],visible=[],selected=null,index=0,L=layout(0),actors=new Map(),allHistory=new Map(),coffeeTimes=new Map(),seenEvents=new Set(),first=true,connected=true,paused=global.matchMedia?.("(prefers-reduced-motion: reduce)").matches||false,raf=0,lastFrame=0,dead=false,night=nightAt(),lastNightCheck=-Infinity,listKey="",newIds=new Set(),scale=1;
+  let current=data,projects=[],visible=[],selected=null,index=0,L=layout(0),actors=new Map(),allHistory=new Map(),coffeeTimes=new Map(),seenEvents=new Set(),first=true,connected=true,paused=global.matchMedia?.("(prefers-reduced-motion: reduce)").matches||false,raf=0,lastFrame=0,dead=false,night=nightAt(),lastNightCheck=-Infinity,listKey="",newIds=new Set(),scale=1,sceneClock=0,visitStart=1800,visitPlan=buildVisitPlan(L),familyLabel="";
   function recache(){
     const width=canvas.getBoundingClientRect().width||W;
     scale=resolutionScale(width,global.devicePixelRatio||1,L.H);
@@ -306,7 +446,7 @@ function makeOffice(host,data,actions){
     if(!visible.some(p=>p.id===selected))selected=visible[0]?.id??null;
     const keys=visible.map(p=>p.id).join(",");
     if(keys!==listKey||L.H!==layout(visible.length).H){
-      listKey=keys;L=layout(visible.length);actors=new Map(visible.map((p,i)=>{
+      listKey=keys;L=layout(visible.length);visitPlan=buildVisitPlan(L);visitStart=sceneClock+1800;actors=new Map(visible.map((p,i)=>{
         const a=initialActor(p,L.desks[i],L,now);
         a.coffeeUntil=coffeeTimes.get(p.id)||0;
         syncActor(a,p,L.desks[i],L,now,false);
@@ -356,6 +496,7 @@ function makeOffice(host,data,actions){
     q("#officeCounts").innerHTML=[["Працівники",projects.length,""],["Активні",projects.filter(p=>actual(p)==="active").length,"work"],["Зупинені",projects.filter(p=>actual(p)==="inactive").length,"idle"],["Помилки",projects.filter(p=>actual(p)==="failed").length,"error"]].map(([label,value,cls])=>'<div><span>'+label+'</span><strong class="'+cls+'">'+value+'</strong></div>').join("");
     q("#officePage").textContent=(index+1)+" / "+Math.max(1,Math.ceil(projects.length/PAGE_SIZE));
     q("#officePrev").disabled=index===0;q("#officeNext").disabled=(index+1)*PAGE_SIZE>=projects.length;
+    q("#officeVisit").disabled=paused||!connected;
     q("#officePause").textContent=paused?"▶ Рух":"Ⅱ Пауза";q("#officePause").setAttribute("aria-pressed",String(paused));
     q("#officeShift").textContent=night?"☾ Нічна зміна · Київ":"☀ Денна зміна · Київ";
     q("#officeRoster").innerHTML=visible.length?visible.map(p=>{const mode=uiMode(p);return '<button type="button" data-office-id="'+Number(p.id)+'" class="office-worker '+(selected===p.id?"selected":"")+'" aria-pressed="'+(selected===p.id)+'"><span class="office-dot '+mode+'"></span><span><b>'+e(p.name)+'</b><small>'+e(actualLabel(p))+' · <span data-office-mode="'+Number(p.id)+'">'+e(modes[mode])+'</span></small></span><span>›</span></button>'}).join(""):'<p class="muted">Немає проєктів.</p><button data-action="add" class="primary">＋ Додати проєкт</button>';
@@ -377,7 +518,11 @@ function makeOffice(host,data,actions){
         if(selected===p.id){const badge=q("#officeCurrentMode");if(badge){badge.textContent=modes[a.mode];badge.className="office-status "+a.mode}}
       }
     }
-    drawFrame(ctx,L,visible,actors,current.metrics||{},(!paused&&connected)?now:0,{backdrop:backing,selected,night,animate:!paused&&connected});
+    if(!paused&&connected)sceneClock+=Math.max(0,dt)*1000;
+    const visit=visitScene(L,visitPlan,sceneClock,visitStart);
+    const label=!connected?"Поза зв’язком · сценки призупинено":paused?"На паузі":visit?visit.phase:"Родина поза офісом";
+    if(label!==familyLabel){familyLabel=label;q("#officeFamilyStatus").textContent=label}
+    drawFrame(ctx,L,visible,actors,current.metrics||{},(!paused&&connected)?now:0,{backdrop:backing,selected,night,animate:!paused&&connected,visit,sceneClock});
   }
   function loop(now){
     raf=0;if(dead||!host.isConnected||!canvas.isConnected){destroy();return}
@@ -397,6 +542,7 @@ function makeOffice(host,data,actions){
   observer?.observe(canvas);
   global.addEventListener?.("resize",resize);
   function destroy(){dead=true;stop();observer?.disconnect();global.removeEventListener?.("resize",resize);document.removeEventListener("visibilitychange",visibility)}
+  q("#officeVisit").onclick=()=>{if(paused||!connected)return;visitStart=sceneClock;paint(performance.now(),0)};
   q("#officePause").onclick=()=>{paused=!paused;if(paused)stop();sync(current,connected)};
   function turn(delta){index+=delta;selected=null;listKey="!";rebuild(performance.now());renderPanel();paint(performance.now(),0)}
   q("#officePrev").onclick=()=>turn(-1);q("#officeNext").onclick=()=>turn(1);
@@ -407,6 +553,6 @@ function makeOffice(host,data,actions){
   recache();sync(data,true);
   return {update(data,ok=true){if(!ok)stop();sync(data,ok)},destroy,hasCanvas(){return canvas.isConnected&&!dead}};
 }
-const exported={mount:makeOffice,layout,seat,target,route,move,modeFor,actual,actualLabel,restartObserved,nightAt,initialActor,syncActor,drawScene,drawFrame,identify,resolutionScale,dogPosition,W,PAGE_SIZE};
+const exported={mount:makeOffice,layout,seat,target,route,move,modeFor,actual,actualLabel,restartObserved,nightAt,initialActor,syncActor,drawScene,drawFrame,identify,resolutionScale,dogPosition,buildVisitPlan,visitScene,ownerSprite,W,PAGE_SIZE};
 if(typeof module!=="undefined"&&module.exports)module.exports=exported;else global.AylaOffice=exported;
 })(typeof window!=="undefined"?window:globalThis);

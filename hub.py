@@ -1193,7 +1193,7 @@ def auth_hash(password,salt):
     return hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(salt),350_000).hex()
 
 class Handler(BaseHTTPRequestHandler):
-    server_version="AylaHub2027/1.4"
+    server_version="AylaHub2027/1.5"
     def log_message(self,fmt,*args):
         # Never log request bodies or passwords.
         print("%s %s"%(self.client_address[0],fmt%args),flush=True)
@@ -1307,11 +1307,11 @@ class Handler(BaseHTTPRequestHandler):
             elif path=="/api/catalog/trash" and method=="POST": out=guarded("catalog",lambda:trash_folder(data))
             elif path=="/api/catalog/restore" and method=="POST": out=guarded("catalog",lambda:restore_folder(data))
             elif path=="/api/hub/status" and method=="GET": out=self_hub_status()
-            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.4","since":START}
+            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.5","since":START}
             elif path=="/api/projects" and method=="POST": out=save_project(data)
             elif path=="/api/projects/create" and method=="POST": out=guarded("create",lambda:create_project(data))
             elif path=="/api/export" and method=="GET":
-                out={"version":"1.4","exported_at":stamp(),"projects":projects()}
+                out={"version":"1.5","exported_at":stamp(),"projects":projects()}
             elif path=="/api/events" and method=="GET":
                 with connect() as c: out=[dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 200")]
             elif path.startswith("/api/p/"):

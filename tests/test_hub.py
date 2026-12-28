@@ -74,7 +74,7 @@ class Integration(unittest.TestCase):
         self.call("login",{"password":"wrong"},status=401)
         type(self).csrf=self.call("login",{"password":PASSWORD})["csrf"]
         self.assertTrue(self.call("session")["authenticated"])
-        self.assertEqual(self.call("config")["hub_version"],"1.4")
+        self.assertEqual(self.call("config")["hub_version"],"1.5")
         session=self.call("session")
         self.assertEqual(len(session["instance_id"]),24)
         status=self.call("hub/status")
@@ -85,11 +85,11 @@ class Integration(unittest.TestCase):
         self.call("hub/restart",{"confirm":"ayla-hub.service"},status=400)
         self.call("hub/restart",{"confirm":"ayla-hub-2027.service","op":"stop"},status=400)
         self.call("hub/restart",{"confirm":"ayla-hub-2027.service"},status=409)
-        with urllib.request.urlopen(self.base+"/office.js?v=1.4") as response:
+        with urllib.request.urlopen(self.base+"/office.js?v=1.5") as response:
             self.assertIn(b"AylaOffice",response.read())
             self.assertIn("script-src 'self'",response.headers["Content-Security-Policy"])
         with urllib.request.urlopen(self.base+"/") as response:
-            self.assertIn(b'/office.js?v=1.4',response.read())
+            self.assertIn(b'/office.js?v=1.5',response.read())
         found=self.call("discovery")
         self.assertIn(str(self.p),[p["path"] for p in found])
         self.call("projects",{"name":"bad","path":"/etc"},status=403)

@@ -120,3 +120,11 @@
 @keyframes hub-spin{to{transform:rotate(360deg)}}.login-card .login-notice{padding:10px;border-radius:8px;background:var(--accent2);color:var(--accent);font-size:13px}
 @media(max-width:650px){.hub-control{padding:13px}.hub-control-head{align-items:flex-start;flex-wrap:wrap}.hub-control-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.hub-control .actions>*{flex:1}.hub-control-kpis strong{font-size:15px}}
 @media(prefers-reduced-motion:reduce){.restart-spinner{animation:none}}
+
+/* v1.5: family visit controls; decorative, not project/service controls. */
+#officeVisit{color:var(--accent);border-color:var(--line)}
+.office-family-strip{display:flex;align-items:center;gap:9px;padding:11px 13px;border-top:1px solid var(--line);background:var(--panel2)}
+.office-family-strip b{display:block;font-size:12px;line-height:1.25;color:var(--text)}
+.office-family-strip small{display:block;font-size:11px;color:var(--muted);margin-top:4px}
+.family-symbol{display:grid;place-items:center;width:34px;height:34px;border-radius:9px;background:var(--accent2);color:var(--accent);font-size:22px;flex:none}
+@media(max-width:520px){.office-controls{justify-content:flex-start}.office-controls #officeVisit{flex:1 1 auto}}

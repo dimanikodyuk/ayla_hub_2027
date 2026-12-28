@@ -68,6 +68,32 @@ test("Ayla patrol and bed animation",()=>{
   for(let t=0;t<40000;t+=100){const pos=of.dogPosition(L,t,true);assert.ok(pos.x>=348&&pos.x<=388);assert.ok(pos.y>=87&&pos.y<=L.H-45);if(pos.mode==="rest")reachedBed=true}
   assert.ok(reachedBed);assert.equal(of.dogPosition(L,(walk+side+1)*1000,true).mode,"rest");
 });
+test("family visits cover every desk and return on repeat",()=>{
+  for(const n of [0,1,6,12]){
+    const L=of.layout(n),plan=of.buildVisitPlan(L),start=1800;
+    const checks=plan.tracks.flat().filter(s=>s.phase==="inspect").map(s=>s.desk).sort((a,b)=>a-b);
+    assert.deepEqual(checks,Array.from({length:n},(_,i)=>i));
+    for(const track of plan.tracks){
+      for(let i=1;i<track.length;i++){
+        assert.deepEqual(track[i].from,track[i-1].to);
+        assert.equal(track[i].start,track[i-1].end);
+      }
+    }
+    assert.equal(of.visitScene(L,plan,start-1,start),null);
+    assert.equal(of.visitScene(L,plan,start, start).owners.length,2);
+    const coffee=of.visitScene(L,plan,start+plan.coffeeStart+100,start);
+    assert.ok(coffee.owners.every(a=>a.phase==="coffee"));
+    const play=of.visitScene(L,plan,start+plan.playStart+1000,start);
+    assert.ok(play.owners.every(a=>a.phase==="play"));
+    assert.ok(play.ball.x>=443&&play.ball.x<=496);
+    assert.ok(play.dog.x>=438&&play.dog.x<=501);
+    const before=of.visitScene(L,plan,start+plan.playStart-.01,start).dog;
+    const after=of.visitScene(L,plan,start+plan.playStart,start).dog;
+    assert.ok(Math.hypot(before.x-after.x,before.y-after.y)<.1);
+    assert.equal(of.visitScene(L,plan,start+plan.end+.1,start),null);
+    assert.equal(of.visitScene(L,plan,start+plan.cycle+1,start).owners.length,2);
+  }
+});
 test("mount lifecycle, roster, pagination and offline controls",()=>{
   const noop=()=>{},ctx={setTransform:noop,fillRect:noop,beginPath:noop,moveTo:noop,lineTo:noop,stroke:noop,fillText:noop,drawImage:noop,measureText:t=>({width:String(t).length*5})};
   const nodes=new Map(),listeners=new Map(),queue=new Map();let next=0;
@@ -84,14 +110,17 @@ test("mount lifecycle, roster, pagination and offline controls",()=>{
   assert.ok(!host.querySelector("#officeRoster").innerHTML.includes("<img"));
   assert.ok(host.querySelector("#officeRoster").innerHTML.includes("&lt;img"));
   assert.equal(queue.size,1);
+  assert.equal(host.querySelector("#officeVisit").disabled,false);
+  host.querySelector("#officeVisit").onclick();
+  assert.match(host.querySelector("#officeFamilyStatus").textContent,/Дмитро й Наталка в офісі/);
   host.querySelector("#officeNext").onclick();assert.equal(host.querySelector("#officePage").textContent,"2 / 2");
   assert.match(host.querySelector("#officeRoster").innerHTML,/Worker 13/);
   host.querySelector("#officePrev").onclick();assert.equal(host.querySelector("#officePage").textContent,"1 / 2");
-  host.querySelector("#officePause").onclick();assert.equal(queue.size,0);
+  host.querySelector("#officePause").onclick();assert.equal(queue.size,0);assert.equal(host.querySelector("#officeVisit").disabled,true);
   host.querySelector("#officePause").onclick();assert.equal(queue.size,1);
   document.hidden=true;listeners.get("visibilitychange")();assert.equal(queue.size,0);
   document.hidden=false;listeners.get("visibilitychange")();assert.equal(queue.size,1);
-  app.update(data,false);assert.equal(queue.size,0);assert.match(host.querySelector("#officeLive").textContent,/Немає зв’язку/);
+  app.update(data,false);assert.equal(queue.size,0);assert.equal(host.querySelector("#officeVisit").disabled,true);assert.match(host.querySelector("#officeLive").textContent,/Немає зв’язку/);
   assert.match(host.querySelector("#officeDetail").innerHTML,/disabled/);
   app.update(data,true);assert.equal(queue.size,1);
   app.destroy();assert.equal(queue.size,0);assert.equal(listeners.size,0);assert.equal(app.hasCanvas(),false);
