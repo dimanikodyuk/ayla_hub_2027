@@ -69,6 +69,9 @@ class Integration(unittest.TestCase):
         self.call("dashboard",status=401)
         self.call("ports",status=401)
         self.call("storage",status=401)
+        self.call("trading",status=401)
+        self.call("trading/refresh",{},status=401)
+        self.call("trading/source",{"id":1},status=401)
         self.call("storage/scan",{},status=401)
         self.call("storage/preview",{"id":1},status=401)
         self.call("hub/status",status=401)
@@ -77,7 +80,7 @@ class Integration(unittest.TestCase):
         self.call("login",{"password":"wrong"},status=401)
         type(self).csrf=self.call("login",{"password":PASSWORD})["csrf"]
         self.assertTrue(self.call("session")["authenticated"])
-        self.assertEqual(self.call("config")["hub_version"],"1.6")
+        self.assertEqual(self.call("config")["hub_version"],"1.7")
         session=self.call("session")
         self.assertEqual(len(session["instance_id"]),24)
         status=self.call("hub/status")
@@ -88,11 +91,11 @@ class Integration(unittest.TestCase):
         self.call("hub/restart",{"confirm":"ayla-hub.service"},status=400)
         self.call("hub/restart",{"confirm":"ayla-hub-2027.service","op":"stop"},status=400)
         self.call("hub/restart",{"confirm":"ayla-hub-2027.service"},status=409)
-        with urllib.request.urlopen(self.base+"/office.js?v=1.6") as response:
+        with urllib.request.urlopen(self.base+"/office.js?v=1.7") as response:
             self.assertIn(b"AylaOffice",response.read())
             self.assertIn("script-src 'self'",response.headers["Content-Security-Policy"])
         with urllib.request.urlopen(self.base+"/") as response:
-            self.assertIn(b'/office.js?v=1.6',response.read())
+            self.assertIn(b'/office.js?v=1.7',response.read())
         found=self.call("discovery")
         self.assertIn(str(self.p),[p["path"] for p in found])
         self.call("projects",{"name":"bad","path":"/etc"},status=403)
@@ -112,7 +115,7 @@ class Integration(unittest.TestCase):
         self.call("catalog/service",{"unit":"ayla-hub-2027.service","op":"delete","confirm":"ayla-hub-2027.service"},status=400)
         self.assertEqual(self.call("dashboard")["projects"][0]["name"],"Sample")
     def test_01b_storage(self):
-        with urllib.request.urlopen(self.base+"/storage.js?v=1.6") as response:
+        with urllib.request.urlopen(self.base+"/storage.js?v=1.7") as response:
             self.assertIn(b"AylaStorage",response.read())
         self.call("storage/scan",{},csrf=False,status=403)
         self.call("storage/preview",{"id":self.pid},csrf=False,status=403)
@@ -148,6 +151,42 @@ class Integration(unittest.TestCase):
             self.assertTrue((self.p/"main.py").exists())
             self.assertTrue((self.p/"test.sqlite").exists())
             self.call("storage/clean",{"token":preview["token"],"confirm":"CLEAR PYC"},status=409)
+    def test_01c_trading(self):
+        with urllib.request.urlopen(self.base+"/trading.js?v=1.7") as response:
+            self.assertIn(b"AylaTrading",response.read())
+        self.call("trading/refresh",{},csrf=False,status=403)
+        self.call("trading/source",{"id":self.pid},csrf=False,status=403)
+        self.call("trading/source",{"id":self.pid,"adapter":"rsi","db_path":"test.sqlite"},status=400)
+        self.call("trading/source",{"id":self.pid,"adapter":"rsi","db_path":"../other.db","paper_confirmed":True},status=400)
+        self.call("trading/source",{"id":self.pid,"adapter":"rsi","db_path":"test.sqlite","paper_confirmed":True},status=400)
+        self.assertTrue(self.call("trading/refresh",{})["accepted"])
+        for i in range(100):
+            r=self.call("trading")
+            if not r["running"] and r["snapshot"] is not None: break
+            time.sleep(.03)
+        else:self.fail("Trading scan did not finish")
+        self.assertIsInstance(r["snapshot"]["accounts"],list)
+        self.assertFalse(self.call("trading/refresh",{})["accepted"])
+        f=self.p/"paper.sqlite3"
+        with sqlite3.connect(f) as c:
+            c.executescript("CREATE TABLE state(id INTEGER,payload TEXT);CREATE TABLE scans(t INTEGER,wallets INTEGER,events INTEGER,errors INTEGER);")
+            e={"cfg":{"capital":200},"balance":201,"positions":{},"last_prices":{},"closed_count":1,"win_count":1,
+               "gains":1,"losses":0,"fees":0.1,"max_dd":0,"trades":[{"end":int(time.time()*1000)-500,"pnl":1,"coin":"BTC","side":1,"fees":.1}]}
+            c.execute("INSERT INTO state VALUES(1,?)",(json.dumps({"engines":{"direct":e},"created":int(time.time()*1000)-1000,"last_tick":int(time.time()*1000)}),))
+        before=hashlib.sha256(f.read_bytes()).hexdigest()
+        self.assertTrue(self.call("trading/source",{"id":self.pid,"adapter":"smart","db_path":"paper.sqlite3","paper_confirmed":True})["ok"])
+        self.assertTrue(self.call("trading/refresh",{})["accepted"])
+        for i in range(100):
+            r=self.call("trading")
+            if not r["running"] and r["snapshot"] is not None:break
+            time.sleep(.03)
+        else:self.fail("Manual trading source did not finish")
+        a=r["snapshot"]["accounts"][0]
+        self.assertEqual(a["periods"]["all"]["pnl"],1)
+        self.assertEqual(a["net_pnl"],1)
+        self.assertEqual(hashlib.sha256(f.read_bytes()).hexdigest(),before)
+        self.assertTrue(self.call("trading/source",{"id":self.pid,"auto":True})["ok"])
+        f.unlink()
     def test_02_files(self):
         prefix=f"p/{self.pid}/"
         listing=self.call(prefix+"files")

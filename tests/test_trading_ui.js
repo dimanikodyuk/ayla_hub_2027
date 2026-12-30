@@ -1,0 +1,47 @@
+"use strict";
+const assert=require("node:assert/strict");
+const t=require("../static/trading.js");
+const flush=()=>new Promise(r=>setImmediate(r));
+function node(){return {innerHTML:"",textContent:"",value:"",checked:false,disabled:false,isConnected:true,onclick:null,oninput:null,onchange:null,querySelectorAll(){return []}}}
+(async()=>{
+  const a=(id,p,c,pnl)=>({id,project_id:p,project:"Bot "+p,label:"<img onerror=x>",strategy:id,currency:c,mode:"paper",unit:"closed",capital:100,equity:100+pnl,net_pnl:pnl,roi_pct:pnl,fees_total:.2,fee_label:"Комісії",equity_basis:"equity",periods:{"7d":{pnl,closed:2,wins:1,win_rate:50,pf:2,fees:.2},all:{pnl,closed:2}},daily:[{day:"2026-12-28",pnl}],history_complete:true,recent:[{symbol:"<script>",time:"2026-12-28T10:00:00Z",pnl,side:"LONG",fee:.2}],source:"data/paper.sqlite3"});
+  const accounts=[a("a",1,"USDT",1),a("b",1,"USDT",10),a("c",2,"USD",5)];
+  let g=t.aggregate(accounts,{1:"b",2:"c"},"7d","all");
+  assert.equal(g.count,2);assert.equal(g.groups.length,2);
+  assert.equal(g.groups.find(v=>v.currency==="USDT").pnl,10);
+  assert.equal(t.aggregate(accounts,{1:"b",2:"c"},"7d","USDT").count,1);
+  assert.equal(t.aggregate(accounts,{1:"b"},"24h","all").missing,1);
+  assert.match(t.curve(accounts[0]),/<polyline/);
+  assert.match(t.curve({daily:[]}),/Немає закритих/);
+  console.log("OK portfolio selection excludes alternatives and groups currencies; missing intervals not zero");
+  const nodes=new Map(),host=node(),calls=[],get=s=>{if(!nodes.has(s))nodes.set(s,node());return nodes.get(s)};
+  host.querySelector=get;host.querySelectorAll=()=>[];
+  Object.defineProperty(get("#tcRows"),"innerHTML",{get(){return this.html||""},set(v){this.html=v;this.picks=Array.from(v.matchAll(/data-tc-pick="(\d+)"/g)).map(m=>{const n=node();n.dataset={tcPick:m[1]};return n});this.rows=Array.from(v.matchAll(/data-tc-row="(\d+)"/g)).map(m=>{const n=node();n.dataset={tcRow:m[1]};return n})}});
+  get("#tcRows").querySelectorAll=s=>s.includes("pick")?get("#tcRows").picks||[]:get("#tcRows").rows||[];
+  const source={id:1,name:"Bot 1",adapter:"rsi",manual:false,files:["data/paper.sqlite3"],account_count:2,status:"ok",message:"Читання успішне"};
+  Object.defineProperty(get("#tcSources"),"innerHTML",{get(){return this.html||""},set(v){this.html=v;this.rows=Array.from(v.matchAll(/data-tc-source="(\d+)"/g)).map(m=>{const n=node();n.dataset={tcSource:m[1]};return n})}});
+  get("#tcSources").querySelectorAll=s=>s.includes("source")?get("#tcSources").rows||[]:[];
+  global.document={getElementById:id=>get("#"+id)};
+  let shown="";
+  const d={running:false,retry_in:0,error:"",adapters:[{id:"rsi",name:"RSI Hunter",paths:["data/paper.sqlite3"]}],snapshot:{epoch:Date.now()/1000,time:"2026-12-28T10:00:00Z",accounts,sources:[source,{...source,id:2,name:"Bot 2",account_count:1}]}};
+  const v=t.mount(host,{api:async (path,body)=>{calls.push([path,body]);if(path==="trading")return d;if(path==="trading/source")return {ok:true};if(path==="trading/refresh")return {accepted:true};throw Error(path)},toast:()=>{},modal:(_,html)=>{shown=html},closeModal:()=>{},openProject:()=>{}});
+  await flush();
+  assert.match(host.innerHTML,/PAPER ONLY/);assert.match(get("#tcRows").innerHTML,/&lt;img/);
+  assert.doesNotMatch(get("#tcRows").innerHTML,/<img/);assert.match(get("#tcDetail").innerHTML,/&lt;script&gt;/);
+  // Bot 2 auto-selected; Bot 1 has two alternatives and is not automatically selected.
+  assert.match(get("#tcSummary").innerHTML,/1 вибрано/);
+  let pick=get("#tcRows").picks[0];pick.checked=true;pick.onchange();
+  assert.match(get("#tcSummary").innerHTML,/2 вибрано/);
+  pick=get("#tcRows").picks[1];pick.checked=true;pick.onchange();
+  assert.match(get("#tcSummary").innerHTML,/2 вибрано/);
+  get("#tcSearch").oninput({target:{value:"absent"}});assert.match(get("#tcRows").innerHTML,/не знайдено/);
+  get("#tcSourcesTab").onclick();get("#tcSources").rows[0].onclick();
+  assert.match(shown,/Це саме paper-БД/);
+  const check=get("#tcPaperConfirm");get("#tcSaveSource").onclick();
+  assert.equal(calls.filter(x=>x[0]==="trading/source").length,0);
+  check.checked=true;check.onchange();get("#tcSaveSource").onclick();await flush();
+  assert.equal(calls.filter(x=>x[0]==="trading/source").length,1);
+  assert.equal(calls.find(x=>x[0]==="trading/source")[1].paper_confirmed,true);
+  v.destroy();assert.equal(v.hasView(),false);
+  console.log("OK view lifecycle, escaped labels, one strategy per project, filtering, source confirmation");
+})().catch(e=>{console.error(e);process.exitCode=1});

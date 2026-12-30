@@ -29,6 +29,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import storage_intelligence as storage_engine
+import trading_center as trading_engine
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("AYLA_HUB_DATA", str(BASE / "data"))).resolve()
@@ -90,6 +91,9 @@ def init():
         CREATE TABLE IF NOT EXISTS trash (
           id INTEGER PRIMARY KEY, original TEXT NOT NULL, stored TEXT NOT NULL,
           created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS trading_sources (
+          project_id INTEGER PRIMARY KEY, project_path TEXT NOT NULL, adapter TEXT NOT NULL, db_path TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS storage_samples (
           id INTEGER PRIMARY KEY, epoch REAL NOT NULL, payload TEXT NOT NULL
@@ -635,6 +639,7 @@ def save_project(data, pid=None):
                 c.execute("UPDATE projects SET name=?,path=?,service=?,port=?,category=?,description=?,favorite=?,repository_url=?,telegram_url=? WHERE id=?", (*values,pid))
     except sqlite3.IntegrityError:
         raise HubError("Цю папку з таким сервісом вже додано")
+    TRADING.invalidate()
     event("project","Збережено проєкт "+values[0],pid)
     return project(pid)
 
@@ -1193,6 +1198,43 @@ def guarded(pid, operation):
     finally:
         with LOCK: BUSY.discard(pid)
 
+def trading_mappings():
+    with connect() as c:
+        return {r["project_id"]:dict(r) for r in c.execute("""SELECT t.* FROM trading_sources t JOIN projects p
+                 ON p.id=t.project_id AND p.path=t.project_path""")}
+
+TRADING = trading_engine.Trading(projects,trading_mappings,safe_root,safe_file)
+
+def trading_source(data):
+    pid=data.get("id")
+    if type(pid) is not int: raise HubError("Обери проєкт")
+    p=project(pid)
+    if data.get("auto") is True:
+        with connect() as c: c.execute("DELETE FROM trading_sources WHERE project_id=?",(pid,))
+        TRADING.invalidate()
+        return {"ok":True}
+    if data.get("paper_confirmed") is not True:
+        raise HubError("Підтвердь, що це лише paper-БД")
+    adapter=data.get("adapter")
+    if not isinstance(adapter,str) or adapter not in trading_engine.ADAPTERS:
+        raise HubError("Невідомий адаптер")
+    try: rel=trading_engine.validate_relative(data.get("db_path"))
+    except trading_engine.Unavailable as e: raise HubError(str(e))
+    path=safe_file(p,rel)
+    if safe_root(p["path"])!=Path(p["path"]): raise HubError("Шлях проєкту змінився",409)
+    # Confirm the known adapter against the selected database before storing mapping.
+    try:
+        with trading_engine.readonly(path,time.monotonic()+5) as db:
+            trading_engine.READERS[adapter](db,safe_root(p["path"]),rel,time.time())
+    except trading_engine.Unavailable as e: raise HubError(str(e))
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, OverflowError, AttributeError):
+        raise HubError("БД недоступна або несумісна з адаптером")
+    with connect() as c:
+        c.execute("INSERT OR REPLACE INTO trading_sources VALUES(?,?,?,?)",(pid,p["path"],adapter,rel))
+    TRADING.invalidate()
+    event("trading","Під’єднано paper-джерело: "+p["name"],pid)
+    return {"ok":True}
+
 STORAGE = storage_engine.Storage(connect, lambda: cfg()["roots"], projects, BASE, DATA)
 CLEAN_PREVIEWS = {}
 CLEAN_LOCK = threading.Lock()
@@ -1252,7 +1294,7 @@ def auth_hash(password,salt):
     return hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(salt),350_000).hex()
 
 class Handler(BaseHTTPRequestHandler):
-    server_version="AylaHub2027/1.6"
+    server_version="AylaHub2027/1.7"
     def log_message(self,fmt,*args):
         # Never log request bodies or passwords.
         print("%s %s"%(self.client_address[0],fmt%args),flush=True)
@@ -1296,7 +1338,7 @@ class Handler(BaseHTTPRequestHandler):
             u=urllib.parse.urlsplit(self.path)
             path=u.path
             q={k:v[-1] for k,v in urllib.parse.parse_qs(u.query).items()}
-            if method=="GET" and path in {"/","/app.js","/office.js","/storage.js","/style.css","/favicon.svg"}:
+            if method=="GET" and path in {"/","/app.js","/office.js","/storage.js","/trading.js","/style.css","/favicon.svg"}:
                 f=STATIC/("index.html" if path=="/" else path[1:])
                 raw=f.read_bytes(); self.send_response(200); self.headers_common()
                 self.send_header("Content-Type",(mimetypes.guess_type(f)[0] or "application/octet-stream")+"; charset=utf-8")
@@ -1365,17 +1407,20 @@ class Handler(BaseHTTPRequestHandler):
             elif path=="/api/catalog/service" and method=="POST": out=guarded("catalog",lambda:catalog_service(data))
             elif path=="/api/catalog/trash" and method=="POST": out=guarded("catalog",lambda:trash_folder(data))
             elif path=="/api/catalog/restore" and method=="POST": out=guarded("catalog",lambda:restore_folder(data))
+            elif path=="/api/trading" and method=="GET": out=TRADING.status()
+            elif path=="/api/trading/refresh" and method=="POST": out=TRADING.refresh()
+            elif path=="/api/trading/source" and method=="POST": out=trading_source(data)
             elif path=="/api/storage" and method=="GET": out=STORAGE.status()
             elif path=="/api/storage/scan" and method=="POST":
                 out=STORAGE.start(system=data.get("system") is True)
             elif path=="/api/storage/preview" and method=="POST": out=storage_preview(data)
             elif path=="/api/storage/clean" and method=="POST": out=storage_cleanup(data)
             elif path=="/api/hub/status" and method=="GET": out=self_hub_status()
-            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.6","since":START}
+            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.7","since":START}
             elif path=="/api/projects" and method=="POST": out=save_project(data)
             elif path=="/api/projects/create" and method=="POST": out=guarded("create",lambda:create_project(data))
             elif path=="/api/export" and method=="GET":
-                out={"version":"1.6","exported_at":stamp(),"projects":projects()}
+                out={"version":"1.7","exported_at":stamp(),"projects":projects()}
             elif path=="/api/events" and method=="GET":
                 with connect() as c: out=[dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 200")]
             elif path.startswith("/api/p/"):
@@ -1400,7 +1445,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     if action=="edit": out=save_project(data,pid)
                     elif action=="remove":
-                        with connect() as c: c.execute("DELETE FROM projects WHERE id=?",(pid,))
+                        with connect() as c:
+                            c.execute("DELETE FROM trading_sources WHERE project_id=?",(pid,))
+                            c.execute("DELETE FROM projects WHERE id=?",(pid,))
+                        TRADING.invalidate()
                         event("project","Вилучено з Hub: "+p["name"],pid); out={"ok":True}
                     elif action=="service": out=guarded(pid,lambda:service_action(p,data.get("op","")))
                     elif action=="file": out=guarded(pid,lambda:file_save(p,data))
