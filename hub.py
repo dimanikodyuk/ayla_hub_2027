@@ -30,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import storage_intelligence as storage_engine
 import trading_center as trading_engine
+import trading_intelligence as trading_intel
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("AYLA_HUB_DATA", str(BASE / "data"))).resolve()
@@ -95,6 +96,14 @@ def init():
         CREATE TABLE IF NOT EXISTS trading_sources (
           project_id INTEGER PRIMARY KEY, project_path TEXT NOT NULL, adapter TEXT NOT NULL, db_path TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS trading_primary (
+          project_id INTEGER PRIMARY KEY, project_path TEXT NOT NULL, account_id TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS trading_report (
+          id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
+          send_time TEXT NOT NULL DEFAULT '09:00', last_day TEXT, last_state TEXT
+        );
+        INSERT OR IGNORE INTO trading_report(id) VALUES(1);
         CREATE TABLE IF NOT EXISTS storage_samples (
           id INTEGER PRIMARY KEY, epoch REAL NOT NULL, payload TEXT NOT NULL
         );
@@ -1204,6 +1213,30 @@ def trading_mappings():
                  ON p.id=t.project_id AND p.path=t.project_path""")}
 
 TRADING = trading_engine.Trading(projects,trading_mappings,safe_root,safe_file)
+REPORTS = trading_intel.Reports(connect,TRADING,DATA / "trading_telegram.secret.json")
+
+def trading_status():
+    state=TRADING.status()
+    report=REPORTS.status()
+    reference=trading_intel.primary((state.get("snapshot") or {}).get("accounts",[]),report["primary"])
+    return {**state,"report":report,"reference":{p:a["id"] for p,a in reference.items()}}
+
+def trading_primary(data):
+    pid=data.get("id");aid=data.get("account_id")
+    if type(pid) is not int: raise HubError("Обери проєкт")
+    p=project(pid)
+    if aid is not None:
+        if not isinstance(aid,str) or not re.fullmatch(r"[0-9a-f]{20}",aid):raise HubError("Некоректний рахунок")
+        snapshot=TRADING.status().get("snapshot") or {}
+        if not any(a["project_id"]==pid and a["id"]==aid for a in snapshot.get("accounts",[])):
+            raise HubError("Рахунок не знайдено у поточному зрізі",409)
+    REPORTS.set_primary(pid,aid,p["path"])
+    return {"ok":True,"report":REPORTS.status()}
+
+def trading_report_config(data):
+    try:return REPORTS.configure(data.get("enabled"),data.get("send_time"))
+    except ValueError as e:raise HubError(str(e))
+
 
 def trading_source(data):
     pid=data.get("id")
@@ -1294,7 +1327,7 @@ def auth_hash(password,salt):
     return hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(salt),350_000).hex()
 
 class Handler(BaseHTTPRequestHandler):
-    server_version="AylaHub2027/1.7"
+    server_version="AylaHub2027/1.8"
     def log_message(self,fmt,*args):
         # Never log request bodies or passwords.
         print("%s %s"%(self.client_address[0],fmt%args),flush=True)
@@ -1407,20 +1440,22 @@ class Handler(BaseHTTPRequestHandler):
             elif path=="/api/catalog/service" and method=="POST": out=guarded("catalog",lambda:catalog_service(data))
             elif path=="/api/catalog/trash" and method=="POST": out=guarded("catalog",lambda:trash_folder(data))
             elif path=="/api/catalog/restore" and method=="POST": out=guarded("catalog",lambda:restore_folder(data))
-            elif path=="/api/trading" and method=="GET": out=TRADING.status()
+            elif path=="/api/trading" and method=="GET": out=trading_status()
             elif path=="/api/trading/refresh" and method=="POST": out=TRADING.refresh()
             elif path=="/api/trading/source" and method=="POST": out=trading_source(data)
+            elif path=="/api/trading/primary" and method=="POST": out=trading_primary(data)
+            elif path=="/api/trading/report" and method=="POST": out=trading_report_config(data)
             elif path=="/api/storage" and method=="GET": out=STORAGE.status()
             elif path=="/api/storage/scan" and method=="POST":
                 out=STORAGE.start(system=data.get("system") is True)
             elif path=="/api/storage/preview" and method=="POST": out=storage_preview(data)
             elif path=="/api/storage/clean" and method=="POST": out=storage_cleanup(data)
             elif path=="/api/hub/status" and method=="GET": out=self_hub_status()
-            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.7","since":START}
+            elif path=="/api/config" and method=="GET": out={"roots":cfg()["roots"],"terminal":cfg().get("allow_terminal",False),"hub_version":"1.8","since":START}
             elif path=="/api/projects" and method=="POST": out=save_project(data)
             elif path=="/api/projects/create" and method=="POST": out=guarded("create",lambda:create_project(data))
             elif path=="/api/export" and method=="GET":
-                out={"version":"1.7","exported_at":stamp(),"projects":projects()}
+                out={"version":"1.8","exported_at":stamp(),"projects":projects()}
             elif path=="/api/events" and method=="GET":
                 with connect() as c: out=[dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 200")]
             elif path.startswith("/api/p/"):
@@ -1447,6 +1482,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif action=="remove":
                         with connect() as c:
                             c.execute("DELETE FROM trading_sources WHERE project_id=?",(pid,))
+                            c.execute("DELETE FROM trading_primary WHERE project_id=?",(pid,))
                             c.execute("DELETE FROM projects WHERE id=?",(pid,))
                         TRADING.invalidate()
                         event("project","Вилучено з Hub: "+p["name"],pid); out={"ok":True}
@@ -1510,6 +1546,7 @@ def main():
     init()
     threading.Thread(target=sampler,daemon=True).start()
     threading.Thread(target=STORAGE.schedule,daemon=True,name="storage-scheduler").start()
+    threading.Thread(target=REPORTS.schedule,daemon=True,name="daily-trading-report").start()
     print(f"Ayla Hub: http://{args.host}:{args.port}",flush=True)
     Server((args.host,args.port),Handler).serve_forever()
 

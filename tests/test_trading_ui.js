@@ -2,46 +2,82 @@
 const assert=require("node:assert/strict");
 const t=require("../static/trading.js");
 const flush=()=>new Promise(r=>setImmediate(r));
-function node(){return {innerHTML:"",textContent:"",value:"",checked:false,disabled:false,isConnected:true,onclick:null,oninput:null,onchange:null,querySelectorAll(){return []}}}
+function node(){
+  let html="",cache=new Map();return {
+    get innerHTML(){return html},set innerHTML(v){html=v;cache=new Map()},
+    textContent:"",value:"",checked:false,disabled:false,isConnected:true,onclick:null,oninput:null,onchange:null,
+    querySelectorAll(sel){
+      if(cache.has(sel))return cache.get(sel);
+      const attr=sel.slice(1,-1),key=attr.slice(5).replace(/-([a-z])/g,(_,v)=>v.toUpperCase());
+      const results=Array.from(html.matchAll(new RegExp(attr+'="([^"]*)"','g'))).map(m=>{const n=node();n.dataset={[key]:m[1]};return n});
+      cache.set(sel,results);return results;
+    }
+  };
+}
 (async()=>{
-  const a=(id,p,c,pnl)=>({id,project_id:p,project:"Bot "+p,label:"<img onerror=x>",strategy:id,currency:c,mode:"paper",unit:"closed",capital:100,equity:100+pnl,net_pnl:pnl,roi_pct:pnl,fees_total:.2,fee_label:"Комісії",equity_basis:"equity",periods:{"7d":{pnl,closed:2,wins:1,win_rate:50,pf:2,fees:.2},all:{pnl,closed:2}},daily:[{day:"2026-12-28",pnl}],history_complete:true,recent:[{symbol:"<script>",time:"2026-12-28T10:00:00Z",pnl,side:"LONG",fee:.2}],source:"data/paper.sqlite3"});
+  const a=(id,p,c,pnl)=>({id,project_id:p,project:"Bot "+p,label:"<img onerror=x>",strategy:id,currency:c,mode:"paper",unit:"closed",capital:100,equity:100+pnl,net_pnl:pnl,roi_pct:pnl,fees_total:.2,fee_label:"Комісії",equity_basis:"equity",periods:{"7d":{pnl,closed:40,wins:20,win_rate:50,pf:2,fees:.2},all:{pnl,closed:40}},daily:[{day:"2027-01-01",pnl}],history_complete:true,recent:[{symbol:"<script>",time:"2027-01-01T10:00:00Z",pnl,side:"LONG",fee:.2}],source:"data/paper.sqlite3",calendar:{"2027-01-01":[pnl,40,20]},heat:{"7d":{complete:true,cells:[[0,pnl,40,20]]},"30d":{complete:false,cells:[[24,pnl,40,20]]}}});
   const accounts=[a("a",1,"USDT",1),a("b",1,"USDT",10),a("c",2,"USD",5)];
-  let g=t.aggregate(accounts,{1:"b",2:"c"},"7d","all");
+  const g=t.aggregate(accounts,{1:"b",2:"c"},"7d","all");
   assert.equal(g.count,2);assert.equal(g.groups.length,2);
   assert.equal(g.groups.find(v=>v.currency==="USDT").pnl,10);
-  assert.equal(t.aggregate(accounts,{1:"b",2:"c"},"7d","USDT").count,1);
-  assert.equal(t.aggregate(accounts,{1:"b"},"24h","all").missing,1);
+  assert.equal(t.aggregate(accounts,{1:"b",2:"c"},"24h","all").missing,2);
   assert.match(t.curve(accounts[0]),/<polyline/);
-  assert.match(t.curve({daily:[]}),/Немає закритих/);
-  console.log("OK portfolio selection excludes alternatives and groups currencies; missing intervals not zero");
+  assert.equal(t.analyst(accounts[0],"7d",Date.now()/1000).sample,true);
+  assert.equal(t.analyst(accounts[0],"24h",Date.now()/1000).label,"Неповні дані");
+  assert.equal(t.compareCandidates(accounts.slice(0,2),"7d",Date.now()/1000).first.account.id,"b");
+  assert.equal(t.compareCandidates(accounts,"7d",Date.now()/1000),null);
+  // Insufficient samples do not qualify as comparison leaders.
+  const low={...accounts[1],periods:{"7d":{pnl:100,closed:1}}};
+  assert.equal(t.compareCandidates([accounts[0],low],"7d",Date.now()/1000),null);
+  const html=t.heatView(accounts[0],"7d","pnl","Europe/Kyiv");
+  assert.equal((html.match(/data-tc-cell=/g)||[]).length,168);
+  assert.match(html,/pos4/);assert.match(t.heatView(accounts[0],"30d","count","Europe/Kyiv"),/часткова історія/);
+  console.log("OK currency-safe summaries, rule-based analyst and all 168 heatmap buckets");
+
   const nodes=new Map(),host=node(),calls=[],get=s=>{if(!nodes.has(s))nodes.set(s,node());return nodes.get(s)};
-  host.querySelector=get;host.querySelectorAll=()=>[];
-  Object.defineProperty(get("#tcRows"),"innerHTML",{get(){return this.html||""},set(v){this.html=v;this.picks=Array.from(v.matchAll(/data-tc-pick="(\d+)"/g)).map(m=>{const n=node();n.dataset={tcPick:m[1]};return n});this.rows=Array.from(v.matchAll(/data-tc-row="(\d+)"/g)).map(m=>{const n=node();n.dataset={tcRow:m[1]};return n})}});
-  get("#tcRows").querySelectorAll=s=>s.includes("pick")?get("#tcRows").picks||[]:get("#tcRows").rows||[];
-  const source={id:1,name:"Bot 1",adapter:"rsi",manual:false,files:["data/paper.sqlite3"],account_count:2,status:"ok",message:"Читання успішне"};
-  Object.defineProperty(get("#tcSources"),"innerHTML",{get(){return this.html||""},set(v){this.html=v;this.rows=Array.from(v.matchAll(/data-tc-source="(\d+)"/g)).map(m=>{const n=node();n.dataset={tcSource:m[1]};return n})}});
-  get("#tcSources").querySelectorAll=s=>s.includes("source")?get("#tcSources").rows||[]:[];
+  host.querySelector=get;
   global.document={getElementById:id=>get("#"+id)};
+  const source={id:1,name:"Bot 1",adapter:"rsi",manual:false,files:["data/paper.sqlite3"],account_count:2,status:"ok",message:"Читання успішне"};
   let shown="";
-  const d={running:false,retry_in:0,error:"",adapters:[{id:"rsi",name:"RSI Hunter",paths:["data/paper.sqlite3"]}],snapshot:{epoch:Date.now()/1000,time:"2026-12-28T10:00:00Z",accounts,sources:[source,{...source,id:2,name:"Bot 2",account_count:1}]}};
-  const v=t.mount(host,{api:async (path,body)=>{calls.push([path,body]);if(path==="trading")return d;if(path==="trading/source")return {ok:true};if(path==="trading/refresh")return {accepted:true};throw Error(path)},toast:()=>{},modal:(_,html)=>{shown=html},closeModal:()=>{},openProject:()=>{}});
-  await flush();
-  assert.match(host.innerHTML,/PAPER ONLY/);assert.match(get("#tcRows").innerHTML,/&lt;img/);
-  assert.doesNotMatch(get("#tcRows").innerHTML,/<img/);assert.match(get("#tcDetail").innerHTML,/&lt;script&gt;/);
-  // Bot 2 auto-selected; Bot 1 has two alternatives and is not automatically selected.
-  assert.match(get("#tcSummary").innerHTML,/1 вибрано/);
-  let pick=get("#tcRows").picks[0];pick.checked=true;pick.onchange();
-  assert.match(get("#tcSummary").innerHTML,/2 вибрано/);
-  pick=get("#tcRows").picks[1];pick.checked=true;pick.onchange();
-  assert.match(get("#tcSummary").innerHTML,/2 вибрано/);
-  get("#tcSearch").oninput({target:{value:"absent"}});assert.match(get("#tcRows").innerHTML,/не знайдено/);
-  get("#tcSourcesTab").onclick();get("#tcSources").rows[0].onclick();
-  assert.match(shown,/Це саме paper-БД/);
-  const check=get("#tcPaperConfirm");get("#tcSaveSource").onclick();
-  assert.equal(calls.filter(x=>x[0]==="trading/source").length,0);
-  check.checked=true;check.onchange();get("#tcSaveSource").onclick();await flush();
-  assert.equal(calls.filter(x=>x[0]==="trading/source").length,1);
-  assert.equal(calls.find(x=>x[0]==="trading/source")[1].paper_confirmed,true);
-  v.destroy();assert.equal(v.hasView(),false);
-  console.log("OK view lifecycle, escaped labels, one strategy per project, filtering, source confirmation");
+  const d={running:false,retry_in:0,error:"",adapters:[{id:"rsi",name:"RSI Hunter",paths:["data/paper.sqlite3"]}],
+    snapshot:{epoch:Date.now()/1000,time:"2027-01-02T10:00:00Z",timezone:"Europe/Kyiv",calendar_days:["2027-01-02","2027-01-01"],accounts,sources:[source,{...source,id:2,name:"Bot 2",account_count:1}]},
+    reference:{1:"a",2:"c"},report:{enabled:false,send_time:"09:00",credentials_ready:false,timezone:"Europe/Kyiv",primary:{}}};
+  assert.equal(t.buildReport(d.snapshot,d.reference,"2027-01-01").totals.USDT.pnl,1);
+  assert.equal(t.buildReport(d.snapshot,d.reference,"2027-01-02").totals.USDT.missing,1);
+  const v=t.mount(host,{api:async(path,body)=>{
+    calls.push([path,body]);if(path==="trading")return d;
+    if(path==="trading/primary"){d.reference[body.id]=body.account_id||"a";return {ok:true}}
+    if(path==="trading/report"){d.report={...d.report,...body};return d.report}
+    if(path==="trading/source")return {ok:true};if(path==="trading/refresh")return {accepted:true};throw Error(path)
+  },toast:()=>{},modal:(_,h)=>{shown=h},closeModal:()=>{},openProject:()=>{}});
+  try{
+    await flush();
+    const clickTab=k=>host.querySelectorAll("[data-tc-tab]").find(b=>b.dataset.tcTab===k).onclick();
+    assert.match(host.innerHTML,/PAPER ONLY/);
+    assert.equal(get("#tcBots").querySelectorAll("[data-tc-bot]").length,2);
+    assert.match(get("#tcBots").innerHTML,/&lt;img/);
+    assert.doesNotMatch(get("#tcBots").innerHTML,/<img/);
+    assert.doesNotMatch(get("#tcBots").innerHTML,/data-tc-strategy/);
+    get("#tcBots").querySelectorAll("[data-tc-bot]")[0].onclick();
+    assert.equal(get("#tcBotDetail").querySelectorAll("[data-tc-strategy]").length,2);
+    assert.match(get("#tcDetail").innerHTML,/&lt;script&gt;/);
+    get("#tcBotDetail").querySelectorAll("[data-tc-strategy]")[1].onclick();
+    get("#tcPrimary").onclick();await flush();
+    assert.equal(d.reference[1],"b");
+    get("#tcBack").onclick();
+    get("#tcSearch").oninput({target:{value:"absent"}});assert.match(get("#tcBots").innerHTML,/не знайдено/);
+    clickTab("analyst");assert.match(get("#tcAnalyst").innerHTML,/Найвищий спостережений/);
+    clickTab("report");assert.match(get("#tcReport").innerHTML,/2027-01-01/);
+    get("#tcReportSettings").onclick();get("#tcReportTime").value="08:00";get("#tcReportEnabled").checked=false;get("#tcSaveReport").onclick();await flush();
+    assert.equal(calls.find(x=>x[0]==="trading/report")[1].send_time,"08:00");
+    clickTab("heatmap");assert.match(get("#tcHeat").innerHTML,/data-tc-cell/);
+    get("#tcHeat").querySelectorAll("[data-tc-cell]")[0].onclick();assert.match(get("#tcHeatHint").textContent,/Пн/);
+    clickTab("sources");get("#tcSources").querySelectorAll("[data-tc-source]")[0].onclick();
+    assert.match(shown,/Це саме paper-БД/);
+    const check=get("#tcPaperConfirm");get("#tcSaveSource").onclick();assert.equal(calls.filter(x=>x[0]==="trading/source").length,0);
+    check.checked=true;check.onchange();get("#tcSaveSource").onclick();await flush();
+    assert.equal(calls.find(x=>x[0]==="trading/source")[1].paper_confirmed,true);
+    console.log("OK project-first layout, detail navigation, primary selection, report settings, heatmap and source confirmation");
+  }finally{v.destroy()}
+  assert.equal(v.hasView(),false);
 })().catch(e=>{console.error(e);process.exitCode=1});

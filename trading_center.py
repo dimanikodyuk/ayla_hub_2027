@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+import trading_intelligence as intelligence
 
 ADAPTERS = {
     "rsi": ("RSI Hunter", ("data/paper.sqlite3",)),
@@ -171,7 +172,7 @@ def trade_summary(rows, now, complete=True, lifetime=None, tail_only=False):
             day=dt.datetime.fromtimestamp(r["t"],dt.timezone.utc).strftime("%Y-%m-%d")
             daily[day]+=r["pnl"]
     history=[{"day":day,"pnl":value} for day,value in sorted(daily.items())]
-    return {"periods":periods,"daily":history,"history_complete":complete or (tail_only and first is not None and first<=now-HISTORY_DAYS*86400),
+    return {**intelligence.calendar_stats(rows,now,complete,tail_only), "periods":periods,"daily":history,"history_complete":complete or (tail_only and first is not None and first<=now-HISTORY_DAYS*86400),
             "first_trade":iso(first),"last_trade":iso(rows[-1]["t"]) if rows else None,
             "recent":[{**{k:v for k,v in r.items() if k!="t"},"time":iso(r["t"])} for r in rows[-RECENT:][::-1]]}
 
@@ -341,7 +342,7 @@ def grid(c,root,rel,now):
     a.update(trade_summary(history,now,not unmatched))
     if unmatched:
         # A partially/unmatched SELL breaks the completeness of the realized ledger.
-        a["periods"]={k:None for k in PERIODS};a["history_complete"]=False;a["daily"]=[]
+        a["periods"]={k:None for k in PERIODS};a["history_complete"]=False;a["daily"]=[];a["calendar"]={};a["heat"]={}
         a["note"]+=" Є неповні зіставлення ("+str(unmatched)+"); закритий PnL приховано."
     return [a]
 
@@ -426,6 +427,11 @@ def collect(projects, mappings, safe_root, safe_file, now=None):
                     import hashlib
                     key=hashlib.sha256((str(pid)+"\0"+rel+"\0"+a["strategy"]).encode()).hexdigest()[:20]
                     a.update(id=key,project_id=pid,project=p["name"],adapter=adapter,source=rel)
+                    started=time_sec(a.get("started"))
+                    if started is not None:
+                        start_day=intelligence.localtime(started).date().isoformat()
+                        for day in a.get("calendar",{}):
+                            if day<start_day:a["calendar"][day]=None
                 accounts.extend(result);source["files"].append(rel);source["account_count"]+=len(result)
             except Unavailable as e:
                 errors.append(str(e))
@@ -437,7 +443,8 @@ def collect(projects, mappings, safe_root, safe_file, now=None):
         else:
             source["status"]="error" if errors else "missing";source["message"]="; ".join(dict.fromkeys(errors)) if errors else "Не знайдено стандартну paper-БД. Вкажи її шлях."
     # Do not expose arbitrary source payloads, paths outside projects, keys or wallet addresses.
-    return {"time":iso(now),"epoch":now,"sources":sources,"accounts":accounts,"limited":omitted}
+    return {"time":iso(now),"epoch":now,"sources":sources,"accounts":accounts,"limited":omitted,
+            "calendar_days":intelligence.dates(now),"timezone":intelligence.ZONE_NAME}
 
 
 def validate_relative(rel):

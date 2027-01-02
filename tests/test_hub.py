@@ -72,6 +72,8 @@ class Integration(unittest.TestCase):
         self.call("trading",status=401)
         self.call("trading/refresh",{},status=401)
         self.call("trading/source",{"id":1},status=401)
+        self.call("trading/primary",{"id":1},status=401)
+        self.call("trading/report",{"enabled":True,"send_time":"09:00"},status=401)
         self.call("storage/scan",{},status=401)
         self.call("storage/preview",{"id":1},status=401)
         self.call("hub/status",status=401)
@@ -80,7 +82,7 @@ class Integration(unittest.TestCase):
         self.call("login",{"password":"wrong"},status=401)
         type(self).csrf=self.call("login",{"password":PASSWORD})["csrf"]
         self.assertTrue(self.call("session")["authenticated"])
-        self.assertEqual(self.call("config")["hub_version"],"1.7")
+        self.assertEqual(self.call("config")["hub_version"],"1.8")
         session=self.call("session")
         self.assertEqual(len(session["instance_id"]),24)
         status=self.call("hub/status")
@@ -91,11 +93,11 @@ class Integration(unittest.TestCase):
         self.call("hub/restart",{"confirm":"ayla-hub.service"},status=400)
         self.call("hub/restart",{"confirm":"ayla-hub-2027.service","op":"stop"},status=400)
         self.call("hub/restart",{"confirm":"ayla-hub-2027.service"},status=409)
-        with urllib.request.urlopen(self.base+"/office.js?v=1.7") as response:
+        with urllib.request.urlopen(self.base+"/office.js?v=1.8") as response:
             self.assertIn(b"AylaOffice",response.read())
             self.assertIn("script-src 'self'",response.headers["Content-Security-Policy"])
         with urllib.request.urlopen(self.base+"/") as response:
-            self.assertIn(b'/office.js?v=1.7',response.read())
+            self.assertIn(b'/office.js?v=1.8',response.read())
         found=self.call("discovery")
         self.assertIn(str(self.p),[p["path"] for p in found])
         self.call("projects",{"name":"bad","path":"/etc"},status=403)
@@ -115,7 +117,7 @@ class Integration(unittest.TestCase):
         self.call("catalog/service",{"unit":"ayla-hub-2027.service","op":"delete","confirm":"ayla-hub-2027.service"},status=400)
         self.assertEqual(self.call("dashboard")["projects"][0]["name"],"Sample")
     def test_01b_storage(self):
-        with urllib.request.urlopen(self.base+"/storage.js?v=1.7") as response:
+        with urllib.request.urlopen(self.base+"/storage.js?v=1.8") as response:
             self.assertIn(b"AylaStorage",response.read())
         self.call("storage/scan",{},csrf=False,status=403)
         self.call("storage/preview",{"id":self.pid},csrf=False,status=403)
@@ -152,10 +154,15 @@ class Integration(unittest.TestCase):
             self.assertTrue((self.p/"test.sqlite").exists())
             self.call("storage/clean",{"token":preview["token"],"confirm":"CLEAR PYC"},status=409)
     def test_01c_trading(self):
-        with urllib.request.urlopen(self.base+"/trading.js?v=1.7") as response:
+        with urllib.request.urlopen(self.base+"/trading.js?v=1.8") as response:
             self.assertIn(b"AylaTrading",response.read())
         self.call("trading/refresh",{},csrf=False,status=403)
         self.call("trading/source",{"id":self.pid},csrf=False,status=403)
+        self.call("trading/primary",{"id":self.pid,"account_id":None},csrf=False,status=403)
+        self.call("trading/report",{"enabled":False,"send_time":"09:00"},csrf=False,status=403)
+        self.call("trading/report",{"enabled":True,"send_time":"09:00"},status=400)
+        self.call("trading/report",{"enabled":False,"send_time":"25:00"},status=400)
+        self.assertFalse(self.call("trading/report",{"enabled":False,"send_time":"08:30"})["enabled"])
         self.call("trading/source",{"id":self.pid,"adapter":"rsi","db_path":"test.sqlite"},status=400)
         self.call("trading/source",{"id":self.pid,"adapter":"rsi","db_path":"../other.db","paper_confirmed":True},status=400)
         self.call("trading/source",{"id":self.pid,"adapter":"rsi","db_path":"test.sqlite","paper_confirmed":True},status=400)
@@ -184,6 +191,15 @@ class Integration(unittest.TestCase):
         a=r["snapshot"]["accounts"][0]
         self.assertEqual(a["periods"]["all"]["pnl"],1)
         self.assertEqual(a["net_pnl"],1)
+        self.assertEqual(r["reference"][str(self.pid)],a["id"])
+        self.assertIn("calendar",a);self.assertIn("heat",a)
+        self.assertFalse(r["report"]["enabled"])
+        self.assertEqual(r["report"]["send_time"],"08:30")
+        self.assertTrue(self.call("trading/primary",{"id":self.pid,"account_id":a["id"]})["ok"])
+        self.assertEqual(self.call("trading")["report"]["primary"][str(self.pid)],a["id"])
+        self.call("trading/primary",{"id":self.pid,"account_id":"0"*20},status=409)
+        self.assertTrue(self.call("trading/primary",{"id":self.pid,"account_id":None})["ok"])
+        self.assertNotIn(str(self.pid),self.call("trading")["report"]["primary"])
         self.assertEqual(hashlib.sha256(f.read_bytes()).hexdigest(),before)
         self.assertTrue(self.call("trading/source",{"id":self.pid,"auto":True})["ok"])
         f.unlink()
